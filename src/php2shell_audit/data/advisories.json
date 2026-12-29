@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "updated": "2026-10-21",
+  "advisories": [
+    {
+      "id": "CVE-2026-109618",
+      "ghsa": "GHSA-w8hw-w9fx-j79w",
+      "title": "Remote code execution through out-of-memory corruption",
+      "url": "https://github.com/php/php-src/security/advisories/GHSA-w8hw-w9fx-j79w",
+      "severity": "critical",
+      "cvss": 9.2
+    },
+    {
+      "id": "CVE-2026-109619",
+      "ghsa": "GHSA-6wmf-4rv5-p3rp",
+      "title": "Remote code execution through stale global state",
+      "url": "https://github.com/php/php-src/security/advisories/GHSA-6wmf-4rv5-p3rp",
+      "severity": "critical",
+      "cvss": 9.2
+    }
+  ],
+  "min_affected_version": "5.4.0",
+  "min_supported_branch": "8.2.0",
+  "fixed_releases": {
+    "8.2": "8.2.35",
+    "8.3": "8.3.36",
+    "8.4": "8.4.27",
+    "8.5": "8.5.12"
+  },
+  "remediation": "Upgrade to PHP 8.2.35, 8.3.36, 8.4.27, or 8.5.12 or newer in the same branch, then restart or redeploy every PHP worker. For vendor packages, install the vendor's package containing the backported fixes."
+}

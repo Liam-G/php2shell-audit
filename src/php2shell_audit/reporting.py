@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .advisory import AdvisoryCatalog
 from .models import ScanReport, Status
 
 
@@ -40,6 +41,37 @@ def render_text(report: ScanReport) -> str:
     if report.notes:
         lines.extend(("", "notes:"))
         lines.extend(f"  - {item}" for item in report.notes)
+    return "\n".join(lines) + "\n"
+
+
+def render_advisories(catalog: AdvisoryCatalog, output_format: str) -> str:
+    if output_format == "json":
+        return json.dumps(catalog.as_dict(), indent=2) + "\n"
+    lines = [
+        "php2shell-audit advisory catalog",
+        f"source: {catalog.source}",
+        f"schema_version: {catalog.schema_version}",
+        f"updated: {catalog.updated}",
+        f"affected_range: >= {catalog.min_affected_version} (EOL < {catalog.min_supported_branch})",
+        "",
+        "advisories:",
+    ]
+    for entry in catalog.advisories:
+        extras: list[str] = []
+        if entry.ghsa:
+            extras.append(entry.ghsa)
+        if entry.severity:
+            extras.append(entry.severity)
+        if entry.cvss is not None:
+            extras.append(f"CVSS {entry.cvss:.1f}")
+        meta = f" ({', '.join(extras)})" if extras else ""
+        lines.append(f"  - {entry.id}{meta}: {entry.title}")
+        if entry.url:
+            lines.append(f"    url: {entry.url}")
+    lines.extend(("", "fixed_releases:"))
+    for (major, minor), fixed in sorted(catalog.fixed_releases.items()):
+        lines.append(f"  - PHP {major}.{minor}: {fixed}")
+    lines.extend(("", f"remediation: {catalog.remediation}"))
     return "\n".join(lines) + "\n"
 
 

@@ -1,0 +1,164 @@
+name: PHP2Shell Audit
+description: Audit PHP runtimes, versions, or logs for PHP2Shell exposure and upload SARIF
+inputs:
+  mode:
+    description: Audit mode — local, version, or hunt
+    required: false
+    default: local
+  php-version:
+    description: PHP version to assess when mode is version (e.g. 8.4.26)
+    required: false
+    default: ""
+  php-bin:
+    description: Space-separated explicit PHP binary paths for local mode
+    required: false
+    default: ""
+  package-revision:
+    description: Optional OS package provenance string for version mode
+    required: false
+    default: ""
+  advisory-file:
+    description: Path to a custom JSON advisory catalog overriding the bundled table
+    required: false
+    default: ""
+  distro-feed:
+    description: Path to an offline JSON distro backport feed
+    required: false
+    default: ""
+  check-osv:
+    description: Set to 'true' to opt in to OSV.dev lookups for detected distro packages
+    required: false
+    default: "false"
+  logs:
+    description: Space-separated log file paths for hunt mode
+    required: false
+    default: ""
+  log-dirs:
+    description: Space-separated log directory paths for hunt mode
+    required: false
+    default: ""
+  processes:
+    description: Set to 'true' to inspect process lineage in hunt mode
+    required: false
+    default: "false"
+  sarif-file:
+    description: Output path for the SARIF 2.1.0 report
+    required: false
+    default: php2shell-audit.sarif
+  upload-sarif:
+    description: Set to 'true' to upload the SARIF report to GitHub Code Scanning
+    required: false
+    default: "true"
+  fail-on-affected:
+    description: Set to 'true' to fail the step when affected versions or indicators are found
+    required: false
+    default: "true"
+outputs:
+  exit-code:
+    description: Exit code returned by php2shell-audit (0 clean, 1 error, 2 affected)
+    value: ${{ steps.audit.outputs.exit-code }}
+  sarif-file:
+    description: Path to the generated SARIF 2.1.0 report
+    value: ${{ inputs.sarif-file }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: python -m pip install "${{ github.action_path }}"
+    - id: audit
+      shell: bash
+      env:
+        AUDIT_MODE: ${{ inputs.mode }}
+        AUDIT_PHP_VERSION: ${{ inputs.php-version }}
+        AUDIT_PHP_BIN: ${{ inputs.php-bin }}
+        AUDIT_PACKAGE_REVISION: ${{ inputs.package-revision }}
+        AUDIT_ADVISORY_FILE: ${{ inputs.advisory-file }}
+        AUDIT_DISTRO_FEED: ${{ inputs.distro-feed }}
+        AUDIT_CHECK_OSV: ${{ inputs.check-osv }}
+        AUDIT_LOGS: ${{ inputs.logs }}
+        AUDIT_LOG_DIRS: ${{ inputs.log-dirs }}
+        AUDIT_PROCESSES: ${{ inputs.processes }}
+        AUDIT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        args=()
+        case "$AUDIT_MODE" in
+          local)
+            args+=(local)
+            if [[ -n "$AUDIT_PHP_BIN" ]]; then
+              read -r -a bins <<< "$AUDIT_PHP_BIN"
+              for bin in "${bins[@]}"; do
+                args+=(--php-bin "$bin")
+              done
+            fi
+            if [[ -n "$AUDIT_ADVISORY_FILE" ]]; then
+              args+=(--advisory-file "$AUDIT_ADVISORY_FILE")
+            fi
+            if [[ -n "$AUDIT_DISTRO_FEED" ]]; then
+              args+=(--distro-feed "$AUDIT_DISTRO_FEED")
+            fi
+            if [[ "$AUDIT_CHECK_OSV" == "true" ]]; then
+              args+=(--check-osv)
+            fi
+            ;;
+          version)
+            if [[ -z "$AUDIT_PHP_VERSION" ]]; then
+              echo "::error::php-version input is required when mode is 'version'"
+              exit 1
+            fi
+            args+=(version "$AUDIT_PHP_VERSION")
+            if [[ -n "$AUDIT_PACKAGE_REVISION" ]]; then
+              args+=(--package-revision "$AUDIT_PACKAGE_REVISION")
+            fi
+            if [[ -n "$AUDIT_ADVISORY_FILE" ]]; then
+              args+=(--advisory-file "$AUDIT_ADVISORY_FILE")
+            fi
+            if [[ -n "$AUDIT_DISTRO_FEED" ]]; then
+              args+=(--distro-feed "$AUDIT_DISTRO_FEED")
+            fi
+            if [[ "$AUDIT_CHECK_OSV" == "true" ]]; then
+              args+=(--check-osv)
+            fi
+            ;;
+          hunt)
+            args+=(hunt)
+            if [[ -n "$AUDIT_LOGS" ]]; then
+              read -r -a log_paths <<< "$AUDIT_LOGS"
+              for path in "${log_paths[@]}"; do
+                args+=(--log "$path")
+              done
+            fi
+            if [[ -n "$AUDIT_LOG_DIRS" ]]; then
+              read -r -a dir_paths <<< "$AUDIT_LOG_DIRS"
+              for dir in "${dir_paths[@]}"; do
+                args+=(--log-dir "$dir")
+              done
+            fi
+            if [[ "$AUDIT_PROCESSES" == "true" ]]; then
+              args+=(--processes)
+            fi
+            ;;
+          *)
+            echo "::error::Unsupported mode '$AUDIT_MODE' (expected local, version, or hunt)"
+            exit 1
+            ;;
+        esac
+        args+=(--format sarif --output "$AUDIT_SARIF_FILE")
+        set +e
+        php2shell-audit "${args[@]}"
+        audit_exit=$?
+        set -e
+        echo "exit-code=$audit_exit" >> "$GITHUB_OUTPUT"
+    - uses: github/codeql-action/upload-sarif@v4
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: php2shell-audit-${{ inputs.mode }}
+    - shell: bash
+      env:
+        AUDIT_EXIT: ${{ steps.audit.outputs.exit-code }}
+        AUDIT_FAIL_ON_AFFECTED: ${{ inputs.fail-on-affected }}
+      run: |
+        if [[ "$AUDIT_EXIT" == "2" && "$AUDIT_FAIL_ON_AFFECTED" != "true" ]]; then
+          exit 0
+        fi
+        exit "$AUDIT_EXIT"

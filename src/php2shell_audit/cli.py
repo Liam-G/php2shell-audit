@@ -6,12 +6,19 @@ import argparse
 from pathlib import Path
 
 from . import __version__
-from .advisory import assess_version, parse_version
+from .advisory import (
+    AdvisoryCatalog,
+    assess_version,
+    load_advisory_catalog,
+    needs_backport_check,
+    parse_version,
+)
+from .backports import DistroFeed, load_distro_feed, verify_backport
 from .hunt import hunt
 from .local import scan_local
 from .models import ScanReport, Status
 from .remote import scan_remote
-from .reporting import render
+from .reporting import render, render_advisories
 
 AUTHORIZATION_ACK = "I_HAVE_AUTHORIZATION"
 
@@ -25,6 +32,33 @@ def _report_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output", type=Path, help="Write the report to this file")
 
 
+def _advisory_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--advisory-file",
+        type=Path,
+        help="Path to a custom JSON advisory catalog overriding the bundled table",
+    )
+
+
+def _backport_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--distro-feed",
+        type=Path,
+        help="Path to an offline JSON distro backport feed",
+    )
+    parser.add_argument(
+        "--check-osv",
+        action="store_true",
+        help="Opt-in: query https://api.osv.dev/v1/query for detected distro package revisions",
+    )
+    parser.add_argument(
+        "--osv-timeout",
+        type=float,
+        default=5.0,
+        help="Timeout in seconds for opt-in OSV.dev lookups (default: 5.0)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="php2shell-audit", description="Safe PHP2Shell exposure assessment."
@@ -36,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     local.add_argument(
         "--php-bin", action="append", default=[], help="Explicit PHP binary; repeatable"
     )
+    _advisory_option(local)
+    _backport_options(local)
     _report_options(local)
 
     remote = commands.add_parser("remote", help="Passively inspect authorized HTTP targets")
@@ -52,13 +88,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Validate and count targets without traffic"
     )
     remote.add_argument("--acknowledge-authorization", metavar="PHRASE")
+    _advisory_option(remote)
     _report_options(remote)
 
     version = commands.add_parser(
         "version", help="Assess a supplied PHP version without executing PHP"
     )
     version.add_argument("php_version")
+    version.add_argument(
+        "--package-revision",
+        help="Optional OS package provenance string (e.g. 'php8.2-cli 8.2.26-1~deb12u2')",
+    )
+    _advisory_option(version)
+    _backport_options(version)
     _report_options(version)
+
+    advisories = commands.add_parser(
+        "advisories", help="Display loaded PHP advisory metadata and fixed release branches"
+    )
+    _advisory_option(advisories)
+    advisories.add_argument("--format", choices=("text", "json"), default="text")
+    advisories.add_argument("--output", type=Path, help="Write the catalog output to this file")
 
     hunt_parser = commands.add_parser(
         "hunt", help="Inspect local logs and process lineage for defensive indicators"
@@ -90,6 +140,28 @@ def _load_targets(path: Path | None) -> list[str]:
     ]
 
 
+def _load_catalog_arg(path: Path | None) -> AdvisoryCatalog:
+    try:
+        return load_advisory_catalog(path)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _load_feed_arg(path: Path | None) -> DistroFeed | None:
+    if path is None:
+        return None
+    try:
+        return load_distro_feed(path)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _validate_osv_timeout(timeout: float) -> float:
+    if not 0 < timeout <= 60:
+        raise ConfigurationError("--osv-timeout must be greater than 0 and at most 60")
+    return timeout
+
+
 def _write_output(content: str, path: Path | None) -> None:
     if path is None:
         print(content, end="")
@@ -99,12 +171,44 @@ def _write_output(content: str, path: Path | None) -> None:
 
 def _execute(args: argparse.Namespace) -> ScanReport:
     if args.command == "local":
-        return scan_local(args.php_bin or None)
+        catalog = _load_catalog_arg(args.advisory_file)
+        feed = _load_feed_arg(args.distro_feed)
+        osv_timeout = _validate_osv_timeout(args.osv_timeout)
+        return scan_local(
+            args.php_bin or None,
+            catalog=catalog,
+            distro_feed=feed,
+            check_osv=args.check_osv,
+            osv_timeout=osv_timeout,
+        )
     if args.command == "version":
+        catalog = _load_catalog_arg(args.advisory_file)
+        feed = _load_feed_arg(args.distro_feed)
+        osv_timeout = _validate_osv_timeout(args.osv_timeout)
         version = parse_version(args.php_version)
         if not version:
             raise ConfigurationError(f"invalid PHP version: {args.php_version!r}")
-        finding = assess_version(version, target=args.php_version, source="command-line argument")
+        backport = None
+        if (
+            args.package_revision
+            and (feed is not None or args.check_osv)
+            and needs_backport_check(version, catalog)
+        ):
+            backport = verify_backport(
+                args.package_revision,
+                cves=catalog.cves,
+                distro_feed=feed,
+                check_osv=args.check_osv,
+                osv_timeout=osv_timeout,
+            )
+        finding = assess_version(
+            version,
+            target=args.php_version,
+            source="command-line argument",
+            package_revision=args.package_revision,
+            catalog=catalog,
+            backport=backport,
+        )
         return ScanReport("version", (finding,))
     if args.command == "hunt":
         if not args.log and not args.log_dir and not args.processes:
@@ -121,6 +225,7 @@ def _execute(args: argparse.Namespace) -> ScanReport:
             max_file_bytes=args.max_file_bytes,
         )
 
+    catalog = _load_catalog_arg(args.advisory_file)
     targets = list(dict.fromkeys([*args.target, *_load_targets(args.target_file)]))
     if not targets:
         raise ConfigurationError("at least one --target or --target-file entry is required")
@@ -148,6 +253,7 @@ def _execute(args: argparse.Namespace) -> ScanReport:
         workers=args.workers,
         verify_tls=not args.no_verify_tls,
         allow_http=args.allow_insecure_http,
+        catalog=catalog,
     )
 
 
@@ -163,6 +269,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
+        if args.command == "advisories":
+            catalog = _load_catalog_arg(args.advisory_file)
+            _write_output(render_advisories(catalog, args.format), args.output)
+            return 0
         report = _execute(args)
         _write_output(render(report, args.format), args.output)
         return report_exit_code(report)

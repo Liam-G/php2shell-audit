@@ -9,7 +9,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .advisory import CVES, assess_version, parse_version
+from .advisory import (
+    AdvisoryCatalog,
+    assess_version,
+    default_catalog,
+    needs_backport_check,
+    parse_version,
+)
+from .backports import DistroFeed, verify_backport
 from .models import Confidence, Finding, ScanReport, Status
 
 PHP_INFO_CODE = r"""echo json_encode([
@@ -84,7 +91,15 @@ def package_revision(binary: str) -> str | None:
     return None
 
 
-def inspect_binary(binary: str) -> Finding:
+def inspect_binary(
+    binary: str,
+    *,
+    catalog: AdvisoryCatalog | None = None,
+    distro_feed: DistroFeed | None = None,
+    check_osv: bool = False,
+    osv_timeout: float = 5.0,
+) -> Finding:
+    active_catalog = catalog or default_catalog()
     result = _command([binary, "-r", PHP_INFO_CODE])
     if result is None:
         return Finding(
@@ -93,7 +108,7 @@ def inspect_binary(binary: str) -> Finding:
             Confidence.HIGH,
             "PHP inspection failed",
             "The binary could not be executed or timed out.",
-            cves=CVES,
+            cves=active_catalog.cves,
         )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()[:500]
@@ -103,7 +118,7 @@ def inspect_binary(binary: str) -> Finding:
             Confidence.HIGH,
             "PHP inspection failed",
             detail or f"PHP exited with status {result.returncode}.",
-            cves=CVES,
+            cves=active_catalog.cves,
         )
     try:
         info = json.loads(result.stdout)
@@ -114,7 +129,7 @@ def inspect_binary(binary: str) -> Finding:
             Confidence.HIGH,
             "PHP returned invalid inspection data",
             result.stdout[:500],
-            cves=CVES,
+            cves=active_catalog.cves,
         )
     version = parse_version(str(info.get("version", "")))
     if not version:
@@ -124,11 +139,24 @@ def inspect_binary(binary: str) -> Finding:
             Confidence.HIGH,
             "PHP version was not recognized",
             str(info.get("version")),
-            cves=CVES,
+            cves=active_catalog.cves,
         )
     canonical = str(Path(binary).resolve())
     package = package_revision(canonical)
-    metadata = {
+    backport = None
+    if (
+        package
+        and (distro_feed is not None or check_osv)
+        and needs_backport_check(version, active_catalog)
+    ):
+        backport = verify_backport(
+            package,
+            cves=active_catalog.cves,
+            distro_feed=distro_feed,
+            check_osv=check_osv,
+            osv_timeout=osv_timeout,
+        )
+    metadata: dict[str, object] = {
         "runtime": info,
         "temporary_mitigation_observations": {
             "memory_limit_unlimited": str(info.get("memory_limit")) == "-1",
@@ -148,10 +176,19 @@ def inspect_binary(binary: str) -> Finding:
         source="executed local PHP binary",
         package_revision=package,
         metadata=metadata,
+        catalog=active_catalog,
+        backport=backport,
     )
 
 
-def scan_local(binaries: list[str] | None = None) -> ScanReport:
+def scan_local(
+    binaries: list[str] | None = None,
+    *,
+    catalog: AdvisoryCatalog | None = None,
+    distro_feed: DistroFeed | None = None,
+    check_osv: bool = False,
+    osv_timeout: float = 5.0,
+) -> ScanReport:
     selected = tuple(binaries) if binaries else discover_binaries()
     if not selected:
         return ScanReport(
@@ -159,10 +196,21 @@ def scan_local(binaries: list[str] | None = None) -> ScanReport:
             (),
             errors=("No PHP binary was found; use --php-bin for a nonstandard path.",),
         )
-    findings = tuple(inspect_binary(item) for item in dict.fromkeys(selected))
+    findings = tuple(
+        inspect_binary(
+            item,
+            catalog=catalog,
+            distro_feed=distro_feed,
+            check_osv=check_osv,
+            osv_timeout=osv_timeout,
+        )
+        for item in dict.fromkeys(selected)
+    )
     errors = tuple(item.detail for item in findings if item.status is Status.ERROR)
-    notes = (
+    notes_list = [
         "Configuration mitigations are observations only; updating is the only "
         "complete mitigation.",
-    )
-    return ScanReport("local", findings, errors, notes)
+    ]
+    if check_osv:
+        notes_list.append("Opt-in OSV.dev distro backport verification was enabled.")
+    return ScanReport("local", findings, errors, tuple(notes_list))

@@ -10,7 +10,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from .advisory import CVES, assess_version, parse_version
+from . import __version__
+from .advisory import AdvisoryCatalog, assess_version, default_catalog, parse_version
 from .models import Confidence, Evidence, Finding, ScanReport, Status
 
 PHP_HEADER_PATTERN = re.compile(r"(?i)PHP[/ ]\s*(\d+\.\d+\.\d+(?:[-+~][^\s;,)]+)?)")
@@ -52,11 +53,26 @@ def normalize_target(value: str, *, allow_http: bool) -> str:
     )
 
 
-def inspect_target(target: str, *, timeout: float, verify_tls: bool, allow_http: bool) -> Finding:
+def inspect_target(
+    target: str,
+    *,
+    timeout: float,
+    verify_tls: bool,
+    allow_http: bool,
+    catalog: AdvisoryCatalog | None = None,
+) -> Finding:
+    active_catalog = catalog or default_catalog()
     try:
         normalized = normalize_target(target, allow_http=allow_http)
     except ValueError as exc:
-        return Finding(target, Status.ERROR, Confidence.LOW, "Invalid target", str(exc), cves=CVES)
+        return Finding(
+            target,
+            Status.ERROR,
+            Confidence.LOW,
+            "Invalid target",
+            str(exc),
+            cves=active_catalog.cves,
+        )
     context = (
         ssl.create_default_context() if verify_tls else ssl._create_unverified_context()  # noqa: S323 - explicit CLI opt-out
     )
@@ -66,7 +82,7 @@ def inspect_target(target: str, *, timeout: float, verify_tls: bool, allow_http:
     request = urllib.request.Request(
         normalized,
         method="HEAD",
-        headers={"User-Agent": "php2shell-audit/0.1 (+safe-header-check)"},
+        headers={"User-Agent": f"php2shell-audit/{__version__} (+safe-header-check)"},
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -79,12 +95,17 @@ def inspect_target(target: str, *, timeout: float, verify_tls: bool, allow_http:
         status_code = exc.code
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return Finding(
-            normalized, Status.ERROR, Confidence.LOW, "HTTP inspection failed", str(exc), cves=CVES
+            normalized,
+            Status.ERROR,
+            Confidence.LOW,
+            "HTTP inspection failed",
+            str(exc),
+            cves=active_catalog.cves,
         )
     values = [value for name in ("X-Powered-By", "Server") for value in headers.get_all(name, [])]
     evidence_text = " | ".join(values)
     match = PHP_HEADER_PATTERN.search(evidence_text)
-    metadata = {"http_status": status_code, "final_url": final_url}
+    metadata: dict[str, object] = {"http_status": status_code, "final_url": final_url}
     if not match:
         evidence = tuple(Evidence("http_header", value, normalized) for value in values)
         return Finding(
@@ -94,7 +115,7 @@ def inspect_target(target: str, *, timeout: float, verify_tls: bool, allow_http:
             "PHP version not disclosed",
             "No precise PHP version appeared in X-Powered-By or Server headers. "
             "This is not evidence that the target is safe.",
-            cves=CVES,
+            cves=active_catalog.cves,
             evidence=evidence,
             metadata=metadata,
         )
@@ -106,23 +127,38 @@ def inspect_target(target: str, *, timeout: float, verify_tls: bool, allow_http:
             Confidence.LOW,
             "PHP version was not recognized",
             match.group(1),
-            cves=CVES,
+            cves=active_catalog.cves,
             metadata=metadata,
         )
     return assess_version(
-        version, target=normalized, source="HTTP response header", remote=True, metadata=metadata
+        version,
+        target=normalized,
+        source="HTTP response header",
+        remote=True,
+        metadata=metadata,
+        catalog=active_catalog,
     )
 
 
 def scan_remote(
-    targets: list[str], *, timeout: float, workers: int, verify_tls: bool, allow_http: bool
+    targets: list[str],
+    *,
+    timeout: float,
+    workers: int,
+    verify_tls: bool,
+    allow_http: bool,
+    catalog: AdvisoryCatalog | None = None,
 ) -> ScanReport:
     unique = list(dict.fromkeys(targets))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         findings = tuple(
             executor.map(
                 lambda item: inspect_target(
-                    item, timeout=timeout, verify_tls=verify_tls, allow_http=allow_http
+                    item,
+                    timeout=timeout,
+                    verify_tls=verify_tls,
+                    allow_http=allow_http,
+                    catalog=catalog,
                 ),
                 unique,
             )

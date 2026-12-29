@@ -25,10 +25,10 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = [
-  "mypy>=1.13,<2",
+  "mypy>=1.13,<3",
   "build>=1.2,<2",
-  "pytest>=8.3,<9",
-  "pytest-cov>=6,<7",
+  "pytest>=8.3,<10",
+  "pytest-cov>=6,<8",
   "ruff>=0.8,<1",
 ]
 
@@ -39,13 +39,17 @@ php2shell-audit = "php2shell_audit.cli:main"
 Homepage = "https://webcracy.ch"
 Repository = "https://github.com/Liam-G/php2shell-audit"
 Issues = "https://github.com/Liam-G/php2shell-audit/issues"
+Changelog = "https://github.com/Liam-G/php2shell-audit/blob/main/CHANGELOG.md"
 "Security policy" = "https://github.com/Liam-G/php2shell-audit/security/policy"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+php2shell_audit = ["data/*.json"]
+
 [tool.pytest.ini_options]
-addopts = "--strict-markers --cov=php2shell_audit --cov-report=term-missing --cov-fail-under=85"
+addopts = "--strict-markers --cov=php2shell_audit --cov-report=term-missing --cov-fail-under=90"
 testpaths = ["tests"]
 
 [tool.ruff]
