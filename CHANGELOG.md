@@ -30,6 +30,9 @@ source checkouts should be checked again.
 - The catalog claimed that the affected range starts at PHP 5.4.0. No advisory says
   so: they give `< fixed` and no lower bound. PHP 5.3 and older were reported as
   `UNKNOWN` with exit code 0 and are now `AFFECTED` with exit code 2.
+- The GitHub Action read only the first line of `logs`, `log-dirs` and `php-bin`, took
+  a boolean typo such as `"True"` for `false`, and did not upload a report written
+  outside the workspace.
 - The GitHub Action ended successfully with `fail-on-affected: "false"` when the
   scanner had rejected its input and written no report.
 
@@ -43,7 +46,7 @@ source checkouts should be checked again.
   output of the bundled one.
 - A tag no longer publishes to PyPI by itself. That is a separate job, enabled with
   the repository variable `PYPI_PUBLISH`, which can also be started later for an
-  existing release.
+  existing tag. Both upload only files built from the tag in the same run.
 - RPM provenance includes the package vendor, for example
   `php-cli 0:8.0.30-8.el9_8.1 (Red Hat, Inc.)`.
 

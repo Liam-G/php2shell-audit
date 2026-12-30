@@ -186,7 +186,7 @@ def load_advisory_catalog(path: Path | None = None) -> AdvisoryCatalog:
         raise ValueError(f"advisory file exceeds 5 MiB: {path}")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"failed to load advisory file {path}: {exc}") from exc
     return _parse_catalog_data(raw, source=str(path))
 

@@ -541,7 +541,7 @@ def load_distro_feed(path: Path) -> DistroFeed:
         raise ValueError(f"distro feed file exceeds 10 MiB: {path}")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"failed to load distro feed {path}: {exc}") from exc
     if isinstance(raw, list):
         items = raw
@@ -973,7 +973,7 @@ def query_osv_backport(
             for ecosystem in ecosystems
             for record in _query_osv(ecosystem, name, timeout=timeout)
         ]
-    except (http.client.HTTPException, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError, RecursionError) as exc:
         return BackportVerification(
             status=BackportStatus.UNVERIFIED,
             package=package,

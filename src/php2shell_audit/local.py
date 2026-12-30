@@ -174,7 +174,9 @@ def inspect_binary(
         )
     try:
         info = json.loads(result.stdout)
-    except (json.JSONDecodeError, TypeError):
+        if not isinstance(info, dict):
+            raise TypeError("not a JSON object")
+    except (TypeError, ValueError, RecursionError):
         return Finding(
             binary,
             Status.ERROR,

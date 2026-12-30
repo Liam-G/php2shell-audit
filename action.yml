@@ -86,13 +86,22 @@ runs:
         AUDIT_LOG_DIRS: ${{ inputs.log-dirs }}
         AUDIT_PROCESSES: ${{ inputs.processes }}
         AUDIT_SARIF_FILE: ${{ inputs.sarif-file }}
+        AUDIT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        AUDIT_FAIL_ON_AFFECTED: ${{ inputs.fail-on-affected }}
       run: |
+        # A typo such as "True" must not silently switch something off.
+        for value in "$AUDIT_CHECK_OSV" "$AUDIT_PROCESSES" "$AUDIT_UPLOAD_SARIF" "$AUDIT_FAIL_ON_AFFECTED"; do
+          if [[ "$value" != "true" && "$value" != "false" ]]; then
+            echo "::error::check-osv, processes, upload-sarif and fail-on-affected must be true or false, not '$value'"
+            exit 1
+          fi
+        done
         args=()
         case "$AUDIT_MODE" in
           local)
             args+=(local)
             if [[ -n "$AUDIT_PHP_BIN" ]]; then
-              read -r -a bins <<< "$AUDIT_PHP_BIN"
+              read -r -d '' -a bins <<< "$AUDIT_PHP_BIN" || true
               for bin in "${bins[@]}"; do
                 args+=(--php-bin "$bin")
               done
@@ -135,13 +144,13 @@ runs:
           hunt)
             args+=(hunt)
             if [[ -n "$AUDIT_LOGS" ]]; then
-              read -r -a log_paths <<< "$AUDIT_LOGS"
+              read -r -d '' -a log_paths <<< "$AUDIT_LOGS" || true
               for path in "${log_paths[@]}"; do
                 args+=(--log "$path")
               done
             fi
             if [[ -n "$AUDIT_LOG_DIRS" ]]; then
-              read -r -a dir_paths <<< "$AUDIT_LOG_DIRS"
+              read -r -d '' -a dir_paths <<< "$AUDIT_LOG_DIRS" || true
               for dir in "${dir_paths[@]}"; do
                 args+=(--log-dir "$dir")
               done
@@ -166,8 +175,11 @@ runs:
           audit_exit=1
         fi
         echo "exit-code=$audit_exit" >> "$GITHUB_OUTPUT"
+        if [[ -s "$AUDIT_SARIF_FILE" ]]; then
+          echo "report-written=true" >> "$GITHUB_OUTPUT"
+        fi
     - uses: github/codeql-action/upload-sarif@v4
-      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      if: always() && inputs.upload-sarif == 'true' && steps.audit.outputs.report-written == 'true'
       with:
         sarif_file: ${{ inputs.sarif-file }}
         category: php2shell-audit-${{ inputs.mode }}

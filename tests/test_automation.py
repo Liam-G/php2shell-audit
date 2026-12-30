@@ -56,40 +56,29 @@ def test_release_stops_when_the_tag_is_not_the_package_version(tmp_path: Path) -
 
 
 def test_github_release_does_not_depend_on_pypi() -> None:
-    release, pypi = job("github-release"), job("pypi-publish")
+    release = job("github-release")
     assert "needs: build\n" in release
+    assert "if: github.event_name == 'push'\n" in release
     assert "GH_REPO: ${{ github.repository }}" in release
-    assert "SHA256SUMS" in job("build")
-    assert "needs: github-release\n" in pypi
-    assert "vars.PYPI_PUBLISH == 'true'" in pypi
+    assert "SHA256SUMS" in release
+    assert "pypi" not in release.split("\n\n")[0].lower()
+
+
+def test_pypi_is_optional_and_gets_only_files_built_in_the_same_run() -> None:
+    pypi = job("publish-pypi")
+    assert "if: github.event_name == 'workflow_dispatch' || vars.PYPI_PUBLISH == 'true'\n" in pypi
+    assert "needs: build\n" in pypi
+    assert "actions/download-artifact@" in pypi
+    assert "run:" not in pypi
+    assert "ref: refs/tags/${{ inputs.tag || github.ref_name }}\n" in job("build")
     assert "workflow_dispatch:\n    inputs:\n      tag:\n" in RELEASE
-
-
-@pytest.mark.parametrize(
-    ("tag", "corrupt", "succeeds"),
-    [("v1.2.3", False, True), ("v1.2.3", True, False), ("v1.2.4", False, False)],
-)
-def test_pypi_receives_only_the_verified_release_files(
-    tmp_path: Path, tag: str, corrupt: bool, succeeds: bool
-) -> None:
-    stub = """
-    [[ "$1 $2 $3 $4" == "release download $TAG --dir" ]] || exit 9
-    mkdir -p "$5"; cd "$5"
-    echo wheel > php2shell_audit-1.2.3-py3-none-any.whl; echo sdist > php2shell_audit-1.2.3.tar.gz
-    sha256sum * > SHA256SUMS
-    """ + ("echo changed > php2shell_audit-1.2.3.tar.gz" if corrupt else "")
-    result = run(script(job("pypi-publish"), "gh release download"), tmp_path, stub, TAG=tag)
-    assert (result.returncode == 0) is succeeds, result.stderr
-    if succeeds:
-        assert sorted(item.name for item in (tmp_path / "dist").iterdir()) == [
-            "php2shell_audit-1.2.3-py3-none-any.whl",
-            "php2shell_audit-1.2.3.tar.gz",
-        ]
 
 
 def run_action(tmp_path: Path, stub: str, **inputs: str) -> tuple[str, str]:
     output = tmp_path / "output"
     env = dict.fromkeys(re.findall(r"^        (AUDIT_\w+): \$\{\{ inputs", ACTION, re.M), "")
+    booleans = ("CHECK_OSV", "PROCESSES", "UPLOAD_SARIF", "FAIL_ON_AFFECTED")
+    env |= {f"AUDIT_{name}": "false" for name in booleans}
     env |= {"AUDIT_SARIF_FILE": "report.sarif", "GITHUB_OUTPUT": str(output)} | inputs
     result = run(script(ACTION, "php2shell-audit "), tmp_path, stub, **env)
     assert result.returncode == 0, result.stderr
@@ -113,7 +102,25 @@ def test_action_reports_a_configuration_error_as_an_error(tmp_path: Path) -> Non
     (tmp_path / "report.sarif").write_text("from an earlier step", encoding="utf-8")
     assert run_action(tmp_path, "exit 2", AUDIT_MODE="local")[0] == "exit-code=1"
     affected = "echo '{}' > report.sarif; exit 2"
-    assert run_action(tmp_path, affected, AUDIT_MODE="local")[0].endswith("exit-code=2")
+    outputs = run_action(tmp_path, affected, AUDIT_MODE="local")[0].splitlines()
+    assert outputs[-2:] == ["exit-code=2", "report-written=true"]
+
+
+def test_action_reads_every_line_of_a_list(tmp_path: Path) -> None:
+    logs = "one.log two.log\nthree.log\n"
+    _, stdout = run_action(
+        tmp_path, 'printf "%s|" "$@"', AUDIT_MODE="hunt", AUDIT_LOGS=logs, AUDIT_LOG_DIRS="a\nb"
+    )
+    assert "|--log|one.log|--log|two.log|--log|three.log|--log-dir|a|--log-dir|b|" in stdout
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["AUDIT_CHECK_OSV", "AUDIT_PROCESSES", "AUDIT_UPLOAD_SARIF", "AUDIT_FAIL_ON_AFFECTED"],
+)
+def test_action_rejects_boolean_typos(tmp_path: Path, name: str) -> None:
+    with pytest.raises(AssertionError):
+        run_action(tmp_path, "exit 0", AUDIT_MODE="local", **{name: "True"})
 
 
 def test_readme_installs_from_github_and_not_from_pypi() -> None:
