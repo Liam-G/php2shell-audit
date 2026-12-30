@@ -336,7 +336,7 @@ def test_unusable_stated_release_is_a_configuration_error(
     options = ("--distro-release", stated)
     with pytest.raises(SystemExit) as raised:
         scan(capsys, tmp_path, "php8.3-cli 8.3.6-0ubuntu0.24.04.13", UBUNTU_2404, options=options)
-    assert raised.value.code == 2
+    assert raised.value.code == 1
     assert message in capsys.readouterr().err
 
 
@@ -367,7 +367,7 @@ def test_feed_entries_that_cannot_be_evidence_are_rejected(
     item = {key: value for key, value in (USN_8948 | changes).items() if value is not None}
     with pytest.raises(SystemExit) as raised:
         scan(capsys, tmp_path, "php8.3-cli 8.3.6-0ubuntu0.24.04.13", UBUNTU_2404, feed=[item])
-    assert raised.value.code == 2
+    assert raised.value.code == 1
     assert message in capsys.readouterr().err
 
 
@@ -577,7 +577,7 @@ def test_unpatched_wins_when_feed_and_osv_disagree(capsys, tmp_path: Path) -> No
 def test_version_mode_rejects_a_package_for_another_php_version(capsys, php_version: str) -> None:
     with pytest.raises(SystemExit) as raised:
         main(["version", php_version, "--package-revision", "php8.2-cli 8.2.26-1~deb12u1"])
-    assert raised.value.code == 2
+    assert raised.value.code == 1
     assert "8.2.26" in capsys.readouterr().err
 
 
@@ -627,5 +627,5 @@ def test_catalog_rejects_a_fixed_release_from_another_branch(capsys, tmp_path: P
     )
     with pytest.raises(SystemExit) as raised:
         main(["version", "8.3.1", "--advisory-file", str(catalog)])
-    assert raised.value.code == 2
+    assert raised.value.code == 1
     assert "8.3" in capsys.readouterr().err

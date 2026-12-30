@@ -30,6 +30,8 @@ source checkouts should be checked again.
 - The catalog claimed that the affected range starts at PHP 5.4.0. No advisory says
   so: they give `< fixed` and no lower bound. PHP 5.3 and older were reported as
   `UNKNOWN` with exit code 0 and are now `AFFECTED` with exit code 2.
+- Invalid options and input files exited with 2, the code for an affected version.
+  They now exit with 1, as documented.
 - The GitHub Action read only the first line of `logs`, `log-dirs` and `php-bin`, took
   a boolean typo such as `"True"` for `false`, and did not upload a report written
   outside the workspace.

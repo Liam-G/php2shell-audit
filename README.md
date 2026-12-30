@@ -298,7 +298,8 @@ against that vendor's advisory.
 
 ## Exit codes
 
-The convention matches `jwt-audit`, `oidc-audit`, `webauthn-audit`, and `noirspect`:
+These are the codes of `jwt-audit` and `oidc-audit` too. `webauthn-audit` also uses
+`2` for findings, but `3` for errors:
 
 | Code | Meaning |
 |---:|---|
