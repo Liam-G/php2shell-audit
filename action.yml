@@ -170,7 +170,7 @@ runs:
         php2shell-audit "${args[@]}"
         audit_exit=$?
         set -e
-        # A rejected option or input file also exits 2, but writes no report.
+        # Without a report there is no result, whatever the exit code says.
         if [[ "$audit_exit" == "2" && ! -s "$AUDIT_SARIF_FILE" ]]; then
           audit_exit=1
         fi

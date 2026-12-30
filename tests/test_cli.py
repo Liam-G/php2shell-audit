@@ -184,6 +184,9 @@ def test_target_file_dry_run(tmp_path: Path, capsys) -> None:
         ["version", "8.4.26", "--osv-timeout", "0"],
         ["local", "--osv-timeout", "120"],
         ["advisories", "--advisory-file", "/nonexistent/advisories.json"],
+        [],
+        ["nope"],
+        ["local", "--nope"],
         ["hunt"],
         ["hunt", "--processes", "--max-files", "0"],
         ["hunt", "--processes", "--max-file-bytes", "0"],
@@ -192,7 +195,7 @@ def test_target_file_dry_run(tmp_path: Path, capsys) -> None:
 def test_invalid_configuration_exits(arguments) -> None:
     with pytest.raises(SystemExit) as raised:
         main(arguments)
-    assert raised.value.code == 2
+    assert raised.value.code == 1
 
 
 def test_target_limit_exits() -> None:

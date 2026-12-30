@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+from typing import NoReturn
 
 from . import __version__
 from .advisory import (
@@ -34,6 +36,14 @@ AUTHORIZATION_ACK = "I_HAVE_AUTHORIZATION"
 
 class ConfigurationError(ValueError):
     pass
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """Exit 1 on usage errors: argparse uses 2, which here means "affected"."""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(1, f"{self.prog}: error: {message}\n")
 
 
 def _report_options(parser: argparse.ArgumentParser) -> None:
@@ -74,7 +84,7 @@ def _backport_options(parser: argparse.ArgumentParser, release_help: str) -> Non
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="php2shell-audit", description="Safe PHP2Shell exposure assessment."
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")

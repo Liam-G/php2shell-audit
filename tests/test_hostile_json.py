@@ -16,5 +16,5 @@ def test_hostile_json_is_a_configuration_error(
     path.write_text(content, encoding="utf-8")
     with pytest.raises(SystemExit) as stopped:
         raise SystemExit(cli.main(["version", "8.3.6", option, str(path)]))
-    assert stopped.value.code not in (0, None)
+    assert stopped.value.code == 1
     assert "failed to load" in capsys.readouterr().err
