@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -16,9 +17,16 @@ from .advisory import (
     needs_backport_check,
     parse_version,
 )
-from .backports import DistroFeed, verify_backport
+from .backports import (
+    DistroFeed,
+    DistroRelease,
+    release_applies,
+    release_from_os_release,
+    verify_backport,
+)
 from .models import Confidence, Finding, ScanReport, Status
 
+APK_CONFIG = Path("/etc/apk")
 PHP_INFO_CODE = r"""echo json_encode([
  "version" => PHP_VERSION,
  "sapi" => PHP_SAPI,
@@ -68,6 +76,42 @@ def _command(args: list[str], timeout: float = 5.0) -> subprocess.CompletedProce
         return None
 
 
+def alpine_repositories() -> tuple[str, ...]:
+    """Return the package repositories configured on an Alpine host."""
+    lines: list[str] = []
+    extra = sorted((APK_CONFIG / "repositories.d").glob("*.list"))
+    for path in (APK_CONFIG / "repositories", *extra):
+        try:
+            lines.extend(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+    return tuple(line.strip() for line in lines if line.strip() and line.strip()[0] != "#")
+
+
+def host_release(stated: DistroRelease | None = None) -> DistroRelease | None:
+    """Return the release this host's packages come from, or None if it is not certain.
+
+    Raises ValueError if the stated release contradicts os-release.
+    """
+    try:
+        detected = release_from_os_release(platform.freedesktop_os_release())
+    except OSError:
+        detected = None
+    if stated is not None:
+        if detected is None or release_applies(detected, stated):
+            return stated
+        if release_applies(stated, detected):
+            return detected
+        raise ValueError(f"--distro-release {stated} contradicts this host's release {detected}")
+    if detected is not None and detected.ecosystem == "Alpine":
+        # Alpine package versions do not name their release, and hosts often add edge.
+        own = re.compile(rf"/v{re.escape(detected.release)}/(?:main|community)/?$")
+        repositories = alpine_repositories()
+        if not repositories or not all(own.search(line) for line in repositories):
+            return None
+    return detected
+
+
 def package_revision(binary: str) -> str | None:
     """Return best-effort package provenance without assuming a backport is fixed."""
     resolved = str(Path(binary).resolve())
@@ -80,10 +124,17 @@ def package_revision(binary: str) -> str | None:
                 return version.stdout.strip()
     if shutil.which("rpm"):
         result = _command(
-            ["rpm", "-qf", "--qf", "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE}", resolved]
+            [
+                "rpm",
+                "-qf",
+                "--qf",
+                "%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} (%{VENDOR})\\n",
+                resolved,
+            ]
         )
-        if result and result.returncode == 0:
-            return result.stdout.strip()
+        owners = set(result.stdout.splitlines()) if result and result.returncode == 0 else set()
+        if len(owners) == 1:
+            return owners.pop().strip()
     if shutil.which("apk"):
         result = _command(["apk", "info", "--who-owns", resolved])
         if result and result.returncode == 0:
@@ -98,6 +149,7 @@ def inspect_binary(
     distro_feed: DistroFeed | None = None,
     check_osv: bool = False,
     osv_timeout: float = 5.0,
+    release: DistroRelease | None = None,
 ) -> Finding:
     active_catalog = catalog or default_catalog()
     result = _command([binary, "-r", PHP_INFO_CODE])
@@ -122,7 +174,9 @@ def inspect_binary(
         )
     try:
         info = json.loads(result.stdout)
-    except (json.JSONDecodeError, TypeError):
+        if not isinstance(info, dict):
+            raise TypeError("not a JSON object")
+    except (TypeError, ValueError, RecursionError):
         return Finding(
             binary,
             Status.ERROR,
@@ -152,9 +206,11 @@ def inspect_binary(
         backport = verify_backport(
             package,
             cves=active_catalog.cves,
+            release=release,
             distro_feed=distro_feed,
             check_osv=check_osv,
             osv_timeout=osv_timeout,
+            php_release=(version.major, version.minor, version.patch),
         )
     metadata: dict[str, object] = {
         "runtime": info,
@@ -188,7 +244,9 @@ def scan_local(
     distro_feed: DistroFeed | None = None,
     check_osv: bool = False,
     osv_timeout: float = 5.0,
+    distro_release: DistroRelease | None = None,
 ) -> ScanReport:
+    release = host_release(distro_release)
     selected = tuple(binaries) if binaries else discover_binaries()
     if not selected:
         return ScanReport(
@@ -203,6 +261,7 @@ def scan_local(
             distro_feed=distro_feed,
             check_osv=check_osv,
             osv_timeout=osv_timeout,
+            release=release,
         )
         for item in dict.fromkeys(selected)
     )

@@ -15,7 +15,7 @@ from .models import Confidence, Evidence, Finding, PhpVersion, Status
 
 VERSION_PATTERN = re.compile(
     r"(?<!\d)(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
-    r"(?P<suffix>(?:[-+~][0-9A-Za-z.+:~_-]+|[A-Za-z][0-9A-Za-z.-]*)?)(?!\d)"
+    r"(?P<suffix>(?:[-+~_][0-9A-Za-z.+:~_-]+|[A-Za-z][0-9A-Za-z.-]*)?)(?!\d)"
 )
 MAX_CATALOG_BYTES = 5 * 1024 * 1024
 
@@ -46,7 +46,7 @@ class AdvisoryCatalog:
     updated: str
     advisories: tuple[AdvisoryEntry, ...]
     fixed_releases: dict[tuple[int, int], PhpVersion]
-    min_affected_version: PhpVersion
+    min_affected_version: PhpVersion | None
     min_supported_branch: PhpVersion
     remediation: str
     source: str = "bundled"
@@ -61,7 +61,9 @@ class AdvisoryCatalog:
             "updated": self.updated,
             "source": self.source,
             "advisories": [entry.as_dict() for entry in self.advisories],
-            "min_affected_version": str(self.min_affected_version),
+            "min_affected_version": (
+                str(self.min_affected_version) if self.min_affected_version else None
+            ),
             "min_supported_branch": str(self.min_supported_branch),
             "fixed_releases": {
                 f"{major}.{minor}": str(version)
@@ -126,11 +128,14 @@ def _parse_catalog_data(raw: Any, *, source: str) -> AdvisoryCatalog:
         parsed_ver = parse_version(ver_str)
         if parsed_ver is None:
             raise ValueError(f"invalid fixed version for branch {branch_key!r}: {ver_str!r}")
+        if parsed_ver.branch != branch:
+            raise ValueError(f"fixed version {ver_str!r} is not in branch {branch_key!r}")
         fixed_releases[branch] = parsed_ver
 
-    min_affected_raw = raw.get("min_affected_version", "5.4.0")
+    # Optional: the PHP advisories say "< fixed" and state no lower bound.
+    min_affected_raw = raw.get("min_affected_version")
     min_affected = parse_version(min_affected_raw) if isinstance(min_affected_raw, str) else None
-    if min_affected is None:
+    if min_affected is None and min_affected_raw is not None:
         raise ValueError(f"invalid min_affected_version: {min_affected_raw!r}")
 
     lowest_branch = min(fixed_releases)
@@ -181,7 +186,7 @@ def load_advisory_catalog(path: Path | None = None) -> AdvisoryCatalog:
         raise ValueError(f"advisory file exceeds 5 MiB: {path}")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"failed to load advisory file {path}: {exc}") from exc
     return _parse_catalog_data(raw, source=str(path))
 
@@ -194,13 +199,14 @@ REMEDIATION: str = DEFAULT_CATALOG.remediation
 
 def is_prerelease(version: PhpVersion) -> bool:
     """Recognize upstream prereleases without treating distro revisions as prereleases."""
-    return bool(re.match(r"(?i)^-?(?:dev|alpha|beta|rc)", version.suffix))
+    return bool(re.match(r"(?i)^[-~_]?(?:dev|alpha|beta|rc)", version.suffix))
 
 
 def needs_backport_check(version: PhpVersion, catalog: AdvisoryCatalog | None = None) -> bool:
     """Return True if an upstream version appears affected and may be vendor-backported."""
     active_catalog = catalog or default_catalog()
-    if version < active_catalog.min_affected_version:
+    lower_bound = active_catalog.min_affected_version
+    if lower_bound is not None and version < lower_bound:
         return False
     fixed = active_catalog.fixed_releases.get(version.branch)
     same_numeric = (
@@ -236,15 +242,16 @@ def assess_version(
         finding_metadata["backport_verification"] = backport.as_dict()
         evidence.extend(backport.evidence)
 
-    if version < active_catalog.min_affected_version:
+    lower_bound = active_catalog.min_affected_version
+    if lower_bound is not None and version < lower_bound:
         return Finding(
             target=target,
             status=Status.UNKNOWN,
             confidence=Confidence.LOW,
             summary="Unsupported version outside the advisory range",
             detail=(
-                f"The published affected range begins at PHP "
-                f"{active_catalog.min_affected_version}, but this release is long end-of-life."
+                f"The advisory catalog in use starts its affected range at PHP {lower_bound}. "
+                "This older release was not assessed; that does not make it safe."
             ),
             version=str(version),
             cves=active_catalog.cves,
@@ -303,7 +310,13 @@ def assess_version(
                 remediation=active_catalog.remediation,
                 metadata=finding_metadata,
             )
-        detail = "This version falls within the PHP project's published affected range."
+        if fixed:
+            detail = f"PHP {version} is below {fixed}, the fixed release for its branch."
+        else:
+            detail = (
+                "The advisories cover every version below the fixed releases and state no lower "
+                "bound. This branch is end-of-life and has no fixed upstream release."
+            )
         confidence = Confidence.LOW if remote else Confidence.HIGH
         if package_revision:
             detail += (

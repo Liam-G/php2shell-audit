@@ -25,11 +25,12 @@ reproducible text, JSON, and SARIF 2.1.0 reports for operators and CI.
 - executes a small read-only PHP expression to collect the exact runtime version, SAPI,
   loaded `php.ini`, and relevant temporary-mitigation settings;
 - records Debian, Ubuntu, RPM, or Alpine package provenance when available;
-- reduces vendor backport false positives via offline `--distro-feed` matching
-  (dpkg, RPM, and Alpine apk version comparators) and opt-in `--check-osv`
-  verification against `https://api.osv.dev/v1/query`;
+- confirms vendor backports for the host's distribution release via offline
+  `--distro-feed` matching (dpkg, RPM, and Alpine apk version comparators) and
+  opt-in `--check-osv` verification against `https://api.osv.dev/v1/query`;
 - compares PHP 8.2–8.5 against the official fixed-release boundaries;
-- identifies PHP 5.4–8.1 as affected/EOL while warning about possible vendor backports;
+- reports every PHP version older than 8.2 as affected and end-of-life, because the PHP
+  advisories state no lower bound, while warning about possible vendor backports;
 - keeps **affected version**, **patched**, **unknown**, and **operational error** distinct;
 - passively reads `X-Powered-By` and `Server` headers with same-origin redirects only;
 - scans target lists concurrently with bounded workers, timeout, and target-count limits;
@@ -44,14 +45,22 @@ reproducible text, JSON, and SARIF 2.1.0 reports for operators and CI.
 
 ## Install
 
+The package is not on PyPI. Install the wheel from the
+[GitHub Release](https://github.com/Liam-G/php2shell-audit/releases):
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install .
+python -m pip install https://github.com/Liam-G/php2shell-audit/releases/download/v0.2.1/php2shell_audit-0.2.1-py3-none-any.whl
 php2shell-audit --version
 ```
 
-From a source checkout, `./phpscanner.py` is also available as a convenience launcher.
+or build it from the tag with
+`python -m pip install git+https://github.com/Liam-G/php2shell-audit@v0.2.1`.
+Each release lists the SHA-256 sums of its files in `SHA256SUMS`.
+
+In a source checkout, use `python -m pip install .`, or run `./phpscanner.py`
+without installing.
 
 ## Local inventory
 
@@ -87,46 +96,81 @@ To verify vendor backports offline using a local JSON feed:
 php2shell-audit local --distro-feed ./distro-backports.json
 ```
 
-Example offline feed (`distro-backports.json`):
+Example offline feed (`distro-backports.json`), checked against the linked
+vendor advisories on 30 December 2026:
 
 ```json
 {
   "schema_version": "1.0",
   "entries": [
     {
-      "ecosystem": "Debian",
-      "package": "php8.2-cli",
-      "fixed_revision": "8.2.26-1~deb12u2",
+      "ecosystem": "Debian:12",
+      "package": "php8.2",
+      "fixed_revision": "8.2.35-1~deb12u1",
       "cves": ["CVE-2026-109618", "CVE-2026-109619"],
-      "advisory": "DSA-6001-1"
+      "advisory": "DLA-4848-1",
+      "url": "https://security-tracker.debian.org/tracker/DLA-4848-1"
     },
     {
-      "ecosystem": "Alpine",
-      "package": "php83",
-      "fixed_revision": "8.3.14-r2"
+      "ecosystem": "Ubuntu:24.04",
+      "package": "php8.3",
+      "fixed_revision": "8.3.6-0ubuntu0.24.04.13",
+      "cves": ["CVE-2026-109618", "CVE-2026-109619"],
+      "advisory": "USN-8948-1",
+      "url": "https://ubuntu.com/security/notices/USN-8948-1"
     },
     {
-      "ecosystem": "RPM",
+      "ecosystem": "Red Hat:9",
       "package": "php-cli",
-      "fixed_revision": "0:8.2.25-2.el9_5",
-      "advisory": "RHSA-2026:9001"
+      "fixed_revision": "0:8.0.30-8.el9_8.1",
+      "cves": ["CVE-2026-109618", "CVE-2026-109619"],
+      "advisory": "RHSA-2026:87151",
+      "url": "https://access.redhat.com/errata/RHSA-2026:87151"
     }
   ]
 }
 ```
 
+Every entry needs these fields, and a feed with an incomplete entry is rejected:
+
+- `ecosystem` names the distribution **and its release**: `Debian:12`,
+  `Ubuntu:24.04`, `Alpine:v3.22`, `Red Hat:9` (all 9.x) or `Red Hat:9.4` (only
+  9.4), `AlmaLinux:9`, `Rocky Linux:9`, `Fedora:43`, `Amazon Linux:2023`. The
+  OSV.dev spellings, such as `Ubuntu:24.04:LTS`, work too;
+- `package` is the binary package, or the source package it is built from;
+- `fixed_revision` is the full package version from the vendor advisory;
+- `cves` lists the CVEs that this revision fixes.
+
 To opt in to online OSV.dev verification (`https://api.osv.dev/v1/query`, TLS
-verified, bounded timeout) for detected distro packages:
+verified, bounded timeout and reply size) for detected distro packages:
 
 ```bash
 php2shell-audit local --check-osv --osv-timeout 5
 ```
 
-When `--check-osv` confirms that a vendor package revision includes the
-backported fixes for all catalog CVEs, the finding is upgraded to `PATCHED`
-with `HIGH` confidence and OSV advisory evidence. When OSV confirms the package
-revision is still vulnerable, it is reported as `AFFECTED` with `HIGH`
-confidence. No OSV traffic is sent unless `--check-osv` is explicitly passed.
+No OSV traffic is sent unless `--check-osv` is explicitly passed.
+
+### What counts as patched
+
+A package is upgraded to `PATCHED` with `HIGH` confidence only when the evidence
+fits it exactly: an official build from the distribution, made for the release
+the host runs, in the same package series, with the same upstream PHP version as
+the fixed revision and at or above it, for every CVE in the catalog. It is
+reported as `AFFECTED` with `HIGH` confidence when it is older than the vendor's
+fix for its release. In every other case the backport stays *unverified* and the
+upstream comparison stands, with `MEDIUM` confidence. In particular:
+
+- Ondřej Surý's packages (`deb.sury.org`), Remi's packages and other rebuilds are
+  separate vendors, so distribution fixes never clear them;
+- RHEL maintains `el9_2`, `el9_4` and each module stream separately, so a fix for
+  one never clears another;
+- when the feed and OSV.dev disagree, the source that says *unpatched* wins;
+- the release comes from `os-release`. If it is missing, or the host runs a
+  derivative distribution, state it with `--distro-release Ubuntu:24.04`;
+- Alpine package versions do not name their release, so it is trusted only when
+  `/etc/apk/repositories` lists nothing but that release's `main` and `community`.
+  Otherwise state it with `--distro-release`;
+- OSV.dev has no Fedora or Amazon Linux advisories; use a feed for those.
 
 ## Advisory catalog
 
@@ -181,10 +225,14 @@ the upstream-looking version. An `UNKNOWN` result is not a clean bill of health.
 ```bash
 php2shell-audit version 8.4.26
 php2shell-audit version 8.4.27 --format json
-php2shell-audit version 8.2.26 \
-  --package-revision "php8.2-cli 8.2.26-1~deb12u2" \
+php2shell-audit version 8.3.6 \
+  --package-revision "php8.3-cli 8.3.6-0ubuntu0.24.04.13" \
+  --distro-release Ubuntu:24.04 \
   --distro-feed ./distro-backports.json
 ```
+
+The package must be a build of the given PHP version. Without `--distro-release`
+no vendor fix can be matched and the backport stays unverified.
 
 ## Incident hunting
 
@@ -221,7 +269,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: Liam-G/php2shell-audit@v0.2.0
+      - uses: Liam-G/php2shell-audit@v0.2.1
         with:
           mode: local
           distro-feed: ./distro-backports.json
@@ -230,7 +278,8 @@ jobs:
 
 Supported modes are `local`, `version` (with `php-version`), and `hunt` (with
 `logs`, `log-dirs`, and/or `processes`). Set `fail-on-affected: "false"` to
-upload SARIF without failing the job on exit code `2`.
+upload SARIF without failing the job on exit code `2`; a rejected input still
+fails it.
 
 ## Fixed upstream releases
 
@@ -241,8 +290,11 @@ upload SARIF without failing the job on exit code `2`.
 | PHP 8.4 | 8.4.27 |
 | PHP 8.5 | 8.5.12 |
 
-PHP 8.1 and older are end-of-life upstream. Some distribution or LTS vendors
-may ship backports, which must be confirmed against that vendor's advisory.
+The PHP advisories describe the affected versions as `< 8.2.35`, `< 8.3.36`,
+`< 8.4.27` and `< 8.5.12`, with no lower bound. PHP 8.1 and older are
+end-of-life upstream and have no fixed release, so they are reported as affected.
+Some distribution or LTS vendors may ship backports, which must be confirmed
+against that vendor's advisory.
 
 ## Exit codes
 

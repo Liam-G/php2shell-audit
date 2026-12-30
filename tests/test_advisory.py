@@ -15,6 +15,7 @@ from php2shell_audit.advisory import (
 )
 from php2shell_audit.backports import BackportStatus, BackportVerification, PackageInfo
 from php2shell_audit.models import Confidence, Evidence, PhpVersion, Status
+from php2shell_audit.reporting import render_advisories
 
 
 def test_parse_distribution_and_header_versions() -> None:
@@ -127,8 +128,9 @@ def test_every_supported_branch_boundary() -> None:
 
 def test_old_ancient_future_and_vendor_package_classification() -> None:
     ancient = assess_version(PhpVersion(5, 3, 29), target="x", source="test")
-    assert ancient.status is Status.UNKNOWN
-    assert not needs_backport_check(PhpVersion(5, 3, 29))
+    assert ancient.status is Status.AFFECTED
+    assert "no lower bound" in ancient.detail
+    assert needs_backport_check(PhpVersion(5, 3, 29))
 
     old = assess_version(PhpVersion(7, 4, 33), target="x", source="test")
     assert old.status is Status.AFFECTED
@@ -146,6 +148,22 @@ def test_old_ancient_future_and_vendor_package_classification() -> None:
     assert not needs_backport_check(PhpVersion(8, 6, 0))
 
 
+def test_catalog_may_state_a_lower_bound(tmp_path: Path) -> None:
+    path = tmp_path / "catalog.json"
+    raw = {
+        "advisories": [{"id": "CVE-2026-0001", "title": "x"}],
+        "fixed_releases": {"8.4": "8.4.27"},
+        "min_affected_version": "8.0.0",
+    }
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    catalog = load_advisory_catalog(path)
+    older = assess_version(PhpVersion(7, 4, 33), target="x", source="test", catalog=catalog)
+    assert older.status is Status.UNKNOWN
+    assert "not assessed" in older.detail
+    assert not needs_backport_check(PhpVersion(7, 4, 33), catalog)
+    assert "from 8.0.0" in render_advisories(catalog, "text")
+
+
 def test_assess_version_with_backport_verifications() -> None:
     pkg = PackageInfo("Debian", "php8.2-cli", "8.2.26-1~deb12u2", "php8.2-cli 8.2.26-1~deb12u2")
     patched_bp = BackportVerification(
@@ -154,7 +172,7 @@ def test_assess_version_with_backport_verifications() -> None:
         source="feed.json",
         detail="Vendor backport confirmed.",
         fixed_revision="8.2.26-1~deb12u2",
-        advisories=("DSA-6001-1",),
+        advisories=("EXAMPLE-DEB",),
         evidence=(Evidence("distro_backport_feed", "Debian:php8.2-cli", "feed.json"),),
     )
     patched = assess_version(
@@ -174,7 +192,7 @@ def test_assess_version_with_backport_verifications() -> None:
         source="https://api.osv.dev/v1/query",
         detail="OSV confirms package is unpatched.",
         fixed_revision="8.2.26-1~deb12u3",
-        advisories=("DSA-6001-1",),
+        advisories=("EXAMPLE-DEB",),
     )
     unpatched = assess_version(
         PhpVersion(8, 2, 26),

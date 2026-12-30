@@ -25,6 +25,12 @@ inputs:
     description: Path to an offline JSON distro backport feed
     required: false
     default: ""
+  distro-release:
+    description: >-
+      Distribution release of the package (e.g. Ubuntu:24.04). Needed in version mode to match a
+      vendor fix; local mode reads it from os-release.
+    required: false
+    default: ""
   check-osv:
     description: Set to 'true' to opt in to OSV.dev lookups for detected distro packages
     required: false
@@ -74,18 +80,28 @@ runs:
         AUDIT_PACKAGE_REVISION: ${{ inputs.package-revision }}
         AUDIT_ADVISORY_FILE: ${{ inputs.advisory-file }}
         AUDIT_DISTRO_FEED: ${{ inputs.distro-feed }}
+        AUDIT_DISTRO_RELEASE: ${{ inputs.distro-release }}
         AUDIT_CHECK_OSV: ${{ inputs.check-osv }}
         AUDIT_LOGS: ${{ inputs.logs }}
         AUDIT_LOG_DIRS: ${{ inputs.log-dirs }}
         AUDIT_PROCESSES: ${{ inputs.processes }}
         AUDIT_SARIF_FILE: ${{ inputs.sarif-file }}
+        AUDIT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        AUDIT_FAIL_ON_AFFECTED: ${{ inputs.fail-on-affected }}
       run: |
+        # A typo such as "True" must not silently switch something off.
+        for value in "$AUDIT_CHECK_OSV" "$AUDIT_PROCESSES" "$AUDIT_UPLOAD_SARIF" "$AUDIT_FAIL_ON_AFFECTED"; do
+          if [[ "$value" != "true" && "$value" != "false" ]]; then
+            echo "::error::check-osv, processes, upload-sarif and fail-on-affected must be true or false, not '$value'"
+            exit 1
+          fi
+        done
         args=()
         case "$AUDIT_MODE" in
           local)
             args+=(local)
             if [[ -n "$AUDIT_PHP_BIN" ]]; then
-              read -r -a bins <<< "$AUDIT_PHP_BIN"
+              read -r -d '' -a bins <<< "$AUDIT_PHP_BIN" || true
               for bin in "${bins[@]}"; do
                 args+=(--php-bin "$bin")
               done
@@ -95,6 +111,9 @@ runs:
             fi
             if [[ -n "$AUDIT_DISTRO_FEED" ]]; then
               args+=(--distro-feed "$AUDIT_DISTRO_FEED")
+            fi
+            if [[ -n "$AUDIT_DISTRO_RELEASE" ]]; then
+              args+=(--distro-release "$AUDIT_DISTRO_RELEASE")
             fi
             if [[ "$AUDIT_CHECK_OSV" == "true" ]]; then
               args+=(--check-osv)
@@ -115,6 +134,9 @@ runs:
             if [[ -n "$AUDIT_DISTRO_FEED" ]]; then
               args+=(--distro-feed "$AUDIT_DISTRO_FEED")
             fi
+            if [[ -n "$AUDIT_DISTRO_RELEASE" ]]; then
+              args+=(--distro-release "$AUDIT_DISTRO_RELEASE")
+            fi
             if [[ "$AUDIT_CHECK_OSV" == "true" ]]; then
               args+=(--check-osv)
             fi
@@ -122,13 +144,13 @@ runs:
           hunt)
             args+=(hunt)
             if [[ -n "$AUDIT_LOGS" ]]; then
-              read -r -a log_paths <<< "$AUDIT_LOGS"
+              read -r -d '' -a log_paths <<< "$AUDIT_LOGS" || true
               for path in "${log_paths[@]}"; do
                 args+=(--log "$path")
               done
             fi
             if [[ -n "$AUDIT_LOG_DIRS" ]]; then
-              read -r -a dir_paths <<< "$AUDIT_LOG_DIRS"
+              read -r -d '' -a dir_paths <<< "$AUDIT_LOG_DIRS" || true
               for dir in "${dir_paths[@]}"; do
                 args+=(--log-dir "$dir")
               done
@@ -143,13 +165,21 @@ runs:
             ;;
         esac
         args+=(--format sarif --output "$AUDIT_SARIF_FILE")
+        rm -f -- "$AUDIT_SARIF_FILE"
         set +e
         php2shell-audit "${args[@]}"
         audit_exit=$?
         set -e
+        # A rejected option or input file also exits 2, but writes no report.
+        if [[ "$audit_exit" == "2" && ! -s "$AUDIT_SARIF_FILE" ]]; then
+          audit_exit=1
+        fi
         echo "exit-code=$audit_exit" >> "$GITHUB_OUTPUT"
+        if [[ -s "$AUDIT_SARIF_FILE" ]]; then
+          echo "report-written=true" >> "$GITHUB_OUTPUT"
+        fi
     - uses: github/codeql-action/upload-sarif@v4
-      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      if: always() && inputs.upload-sarif == 'true' && steps.audit.outputs.report-written == 'true'
       with:
         sarif_file: ${{ inputs.sarif-file }}
         category: php2shell-audit-${{ inputs.mode }}
