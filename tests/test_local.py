@@ -5,11 +5,15 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
+import pytest
+
 from php2shell_audit.advisory import load_advisory_catalog
-from php2shell_audit.backports import load_distro_feed
+from php2shell_audit.backports import DistroRelease, load_distro_feed
 from php2shell_audit.local import (
     _command,
+    alpine_repositories,
     discover_binaries,
+    host_release,
     inspect_binary,
     package_revision,
     scan_local,
@@ -118,7 +122,7 @@ def test_package_revision_reduces_confidence(command, _package) -> None:
     assert "backport" in finding.detail
 
 
-@patch("php2shell_audit.local.package_revision", return_value="php8.2-cli 8.2.26-1~deb12u2")
+@patch("php2shell_audit.local.package_revision", return_value="php8.2-cli 8.2.29-1~deb12u2")
 @patch("php2shell_audit.local._command")
 def test_local_binary_with_distro_feed_marks_backport_patched(
     command, _package, tmp_path: Path
@@ -129,10 +133,10 @@ def test_local_binary_with_distro_feed_marks_backport_patched(
             {
                 "entries": [
                     {
-                        "ecosystem": "Debian",
+                        "ecosystem": "Debian:12",
                         "package": "php8.2-cli",
-                        "fixed_revision": "8.2.26-1~deb12u2",
-                        "advisory": "DSA-6001-1",
+                        "fixed_revision": "8.2.29-1~deb12u2",
+                        "cves": ["CVE-2026-109618", "CVE-2026-109619"],
                     }
                 ]
             }
@@ -140,8 +144,12 @@ def test_local_binary_with_distro_feed_marks_backport_patched(
         encoding="utf-8",
     )
     feed = load_distro_feed(feed_file)
-    command.return_value = php_result("8.2.26")
-    finding = inspect_binary("/usr/bin/php8.2", distro_feed=feed)
+    command.return_value = php_result("8.2.29")
+    unknown_release = inspect_binary("/usr/bin/php8.2", distro_feed=feed)
+    assert unknown_release.status is Status.AFFECTED
+    finding = inspect_binary(
+        "/usr/bin/php8.2", distro_feed=feed, release=DistroRelease("Debian", "12")
+    )
     assert finding.status is Status.PATCHED
     assert finding.confidence is Confidence.HIGH
     assert finding.metadata["backport_verification"]["status"] == "patched"
@@ -249,8 +257,14 @@ def test_debian_rpm_apk_and_missing_package_lookups(which, command) -> None:
 
     # rpm success
     which.side_effect = lambda name: "/usr/bin/rpm" if name == "rpm" else None
-    command.side_effect = [CompletedProcess([], 0, "php-cli 0:8.2.25-2.el9_5\n", "")]
-    assert package_revision("/usr/bin/php") == "php-cli 0:8.2.25-2.el9_5"
+    owner = "php-cli 0:8.2.25-2.el9_5 (Red Hat, Inc.)"
+    command.side_effect = [CompletedProcess([], 0, f"{owner}\n{owner}\n", "")]
+    assert package_revision("/usr/bin/php") == owner
+    assert "(%{VENDOR})\\n" in command.call_args.args[0][3]
+
+    # a file claimed by two different packages has no single provenance
+    command.side_effect = [CompletedProcess([], 0, f"{owner}\nother 0:1-1 (X)\n", "")]
+    assert package_revision("/usr/bin/php") is None
 
     # apk success
     which.side_effect = lambda name: "/sbin/apk" if name == "apk" else None
@@ -262,3 +276,25 @@ def test_debian_rpm_apk_and_missing_package_lookups(which, command) -> None:
     # no package manager installed
     which.side_effect = lambda _name: None
     assert package_revision("/usr/bin/php") is None
+
+
+def test_host_release_from_os_release_and_repositories(tmp_path: Path) -> None:
+    with patch("platform.freedesktop_os_release", side_effect=OSError("missing")):
+        assert host_release() is None
+        assert host_release(DistroRelease("Debian", "12")) == DistroRelease("Debian", "12")
+    rhel = {"ID": "rhel", "VERSION_ID": "9.8"}
+    with patch("platform.freedesktop_os_release", return_value=rhel):
+        assert host_release() == DistroRelease("Red Hat", "9.8")
+        assert host_release(DistroRelease("Red Hat", "9")) == DistroRelease("Red Hat", "9.8")
+        with pytest.raises(ValueError, match="contradicts"):
+            host_release(DistroRelease("Red Hat", "9.4"))
+
+
+def test_alpine_repositories_reads_every_configured_file(tmp_path: Path) -> None:
+    (tmp_path / "repositories.d").mkdir()
+    (tmp_path / "repositories").write_text("# comment\n\nhttps://a/v3.22/main\n", encoding="utf-8")
+    (tmp_path / "repositories.d" / "x.list").write_text("https://b/edge/main\n", encoding="utf-8")
+    with patch("php2shell_audit.local.APK_CONFIG", tmp_path):
+        assert alpine_repositories() == ("https://a/v3.22/main", "https://b/edge/main")
+    with patch("php2shell_audit.local.APK_CONFIG", tmp_path / "absent"):
+        assert alpine_repositories() == ()

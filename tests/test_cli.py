@@ -50,10 +50,10 @@ def test_version_with_custom_advisory_file_and_distro_feed(tmp_path: Path, capsy
             {
                 "entries": [
                     {
-                        "ecosystem": "Debian",
+                        "ecosystem": "Debian:12",
                         "package": "php8.2-cli",
-                        "fixed_revision": "8.2.26-1~deb12u2",
-                        "advisory": "DSA-6001-1",
+                        "fixed_revision": "8.2.29-1~deb12u2",
+                        "cves": ["CVE-2026-109618", "CVE-2026-109619"],
                     }
                 ]
             }
@@ -64,9 +64,11 @@ def test_version_with_custom_advisory_file_and_distro_feed(tmp_path: Path, capsy
         main(
             [
                 "version",
-                "8.2.26",
+                "8.2.29",
                 "--package-revision",
-                "php8.2-cli 8.2.26-1~deb12u2",
+                "php8.2-cli 8.2.29-1~deb12u2",
+                "--distro-release",
+                "Debian:12",
                 "--distro-feed",
                 str(feed_path),
             ]
@@ -79,9 +81,11 @@ def test_version_with_custom_advisory_file_and_distro_feed(tmp_path: Path, capsy
         main(
             [
                 "version",
-                "8.2.26",
+                "8.2.29",
                 "--package-revision",
-                "php8.2-cli 8.2.26-1~deb12u1",
+                "php8.2-cli 8.2.29-1~deb12u1",
+                "--distro-release",
+                "Debian:12",
                 "--distro-feed",
                 str(feed_path),
             ]

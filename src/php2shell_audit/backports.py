@@ -1,13 +1,20 @@
-"""Distribution backport verification (offline feeds and optional OSV.dev lookup)."""
+"""Distribution backport verification (offline feeds and optional OSV.dev lookup).
+
+PATCHED is only ever returned on positive evidence: an official build of the package, made for
+the release the host runs, carrying the same upstream version as the vendor's fixed revision and
+at or above it, for every CVE in the catalog. Anything less is UNVERIFIED.
+"""
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import ssl
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -16,7 +23,9 @@ from . import __version__
 from .models import Evidence
 
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
-MAX_OSV_RESPONSE_BYTES = 2 * 1024 * 1024
+# Unfiltered replies for one PHP package reach about 3 MiB for Ubuntu.
+MAX_OSV_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_OSV_PAGES = 10
 MAX_FEED_BYTES = 10 * 1024 * 1024
 
 _APK_WHO_OWNS = re.compile(r"is owned by\s+(?P<pkgver>\S+)\s*$")
@@ -35,6 +44,7 @@ _APK_SUFFIX_ORDER: dict[str, int] = {
     "p": 5,
 }
 _RPM_DIST_HINT = re.compile(r"\.(?:el\d+|fc\d+|amzn\d+|rhel|rocky|alma|sles|suse|module)", re.I)
+_CVE_ID = re.compile(r"CVE-\d{4}-\d{4,}")
 
 _RPM_ECOSYSTEMS = frozenset(
     {
@@ -56,10 +66,73 @@ _RPM_ECOSYSTEMS = frozenset(
 )
 
 
+# Red Hat rebuilds share version numbers, so the vendor tag of the installed RPM is compared too.
+_RPM_VENDORS: dict[str, str] = {
+    "Red Hat": "red hat",
+    "AlmaLinux": "almalinux",
+    "Rocky Linux": "rocky",
+    "Fedora": "fedora project",
+    "Amazon Linux": "amazon linux",
+}
+_RHEL_FAMILY = frozenset({"Red Hat", "AlmaLinux", "Rocky Linux"})
+_OS_RELEASE_IDS: dict[str, str] = {
+    "debian": "Debian",
+    "ubuntu": "Ubuntu",
+    "alpine": "Alpine",
+    "rhel": "Red Hat",
+    "almalinux": "AlmaLinux",
+    "rocky": "Rocky Linux",
+    "fedora": "Fedora",
+    "amzn": "Amazon Linux",
+}
+# How each supported distribution writes its release inside an ecosystem qualifier.
+_RELEASE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "Debian": re.compile(r"^(\d+)(?:\.\d+)?$"),
+    "Ubuntu": re.compile(r"(?:^|:)(\d{2}\.\d{2})(?:$|[:.])"),
+    "Alpine": re.compile(r"^v?(\d+\.\d+)(?:\.\d+)?$"),
+    "Red Hat": re.compile(r"(?:^|:)(\d+(?:\.\d+)?)(?:$|:)"),
+    "AlmaLinux": re.compile(r"^(\d+(?:\.\d+)?)$"),
+    "Rocky Linux": re.compile(r"^(\d+(?:\.\d+)?)$"),
+    "Fedora": re.compile(r"^(\d+)$"),
+    "Amazon Linux": re.compile(r"^(\d+)(?:\.\d+)*$"),
+}
+DISTRO_RELEASE_EXAMPLES = (
+    "Debian:12, Ubuntu:24.04, Alpine:v3.22, Red Hat:9.8, AlmaLinux:9, Rocky Linux:9, "
+    "Fedora:43, Amazon Linux:2023"
+)
+
+# Shapes of official revisions. Third-party builds (Sury, Remi, PPAs) do not fit them.
+_DEBIAN_REVISION = re.compile(
+    r"\d+(?:\.\d+)*(?P<tag>[+~]deb(?P<release>\d+))?(?(tag)u\d+)(?:\+b\d+)?"
+)
+_UBUNTU_REVISION = re.compile(r"(?P<base>\d+ubuntu\d+(?:\.\d+)*)(?P<esm>\+esm\d+)?")
+_UBUNTU_RELEASE = re.compile(r"ubuntu\d+\.(\d{2}\.\d{2})(?:\.|$)")
+_ALPINE_VERSION = re.compile(r"\d+(?:\.\d+)*[a-z]?(?:_[a-z]+\d*)*-r\d+")
+_RHEL_RELEASE = re.compile(
+    r"\d+(?:\.\d+)*\."
+    r"(?:el(?P<major>\d+)(?:_(?P<minor>\d+))?"
+    r"|module[+_]el(?P<mod_major>\d+)\.(?P<mod_minor>\d+)\.\d+\+\d+\+[0-9a-f]+)"
+    r"(?:\.\d+)*(?:\.(?P<rebuild>alma|rocky)(?:\.\d+)*)?"
+)
+_FEDORA_RELEASE = re.compile(r"\d+(?:\.\d+)*\.fc(?P<release>\d+)(?:\.\d+)*")
+_AMAZON_RELEASE = re.compile(r"\d+(?:\.\d+)*\.amzn(?P<release>\d+)(?:\.\d+)*")
+
+
 class BackportStatus(str, Enum):
     PATCHED = "patched"
     UNPATCHED = "unpatched"
     UNVERIFIED = "unverified"
+
+
+@dataclass(frozen=True)
+class DistroRelease:
+    """A distribution and the release it is at, e.g. Ubuntu 24.04 or Red Hat 9.8."""
+
+    ecosystem: str
+    release: str
+
+    def __str__(self) -> str:
+        return f"{self.ecosystem}:{self.release}"
 
 
 @dataclass(frozen=True)
@@ -68,14 +141,17 @@ class PackageInfo:
     name: str
     version: str
     raw: str
+    vendor: str | None = None
 
 
 @dataclass(frozen=True)
 class DistroBackportEntry:
-    ecosystem: str
+    """A vendor statement; ``fixed_revision`` is None when no fix has been published."""
+
+    distro: DistroRelease
     package: str
-    fixed_revision: str
-    cves: tuple[str, ...] = ()
+    fixed_revision: str | None
+    cves: tuple[str, ...]
     advisory: str | None = None
     url: str | None = None
 
@@ -96,12 +172,14 @@ class BackportVerification:
     advisories: tuple[str, ...] = ()
     evidence: tuple[Evidence, ...] = ()
     error: str | None = None
+    release: DistroRelease | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "status": self.status.value,
             "source": self.source,
             "detail": self.detail,
+            "distro_release": str(self.release) if self.release else None,
             "package": (
                 {
                     "ecosystem": self.package.ecosystem,
@@ -138,20 +216,43 @@ def normalize_ecosystem(ecosystem: str) -> str:
         return "SUSE"
     if base == "fedora":
         return "Fedora"
+    if base in {"amazon linux", "amazon", "amzn"}:
+        return "Amazon Linux"
     if base == "rpm":
         return "RPM"
     return cleaned
 
 
-def ecosystems_match(feed_ecosystem: str, package_ecosystem: str) -> bool:
-    """Return True if a feed ecosystem applies to the detected package ecosystem."""
-    feed_norm = normalize_ecosystem(feed_ecosystem).lower()
-    pkg_norm = normalize_ecosystem(package_ecosystem).lower()
-    if feed_norm == pkg_norm:
+def parse_distro_release(value: str) -> DistroRelease | None:
+    """Parse a release-qualified ecosystem such as ``Ubuntu:24.04:LTS`` or ``Debian:12``."""
+    ecosystem = normalize_ecosystem(value)
+    pattern = _RELEASE_PATTERNS.get(ecosystem)
+    if pattern is None or ":" not in value:
+        return None
+    match = pattern.search(value.split(":", 1)[1].strip())
+    return DistroRelease(ecosystem, match.group(1)) if match else None
+
+
+def release_from_os_release(info: Mapping[str, str]) -> DistroRelease | None:
+    """Map os-release fields to a release. Derivatives are not the distribution they derive from."""
+    ecosystem = _OS_RELEASE_IDS.get(info.get("ID", "").lower())
+    if ecosystem is None:
+        return None
+    return parse_distro_release(f"{ecosystem}:{info.get('VERSION_ID', '')}")
+
+
+def release_applies(advisory: DistroRelease, host: DistroRelease) -> bool:
+    """Return True if an advisory for one release is a statement about the host's release."""
+    if advisory.ecosystem != host.ecosystem:
+        return False
+    if advisory.release == host.release:
         return True
-    if feed_norm == "rpm" and pkg_norm in _RPM_ECOSYSTEMS:
-        return True
-    return pkg_norm == "rpm" and feed_norm in _RPM_ECOSYSTEMS
+    # "Red Hat 9" advisories cover every 9.x host; a 9.4 advisory covers only 9.4.
+    return (
+        advisory.ecosystem in _RHEL_FAMILY
+        and "." not in advisory.release
+        and host.release.split(".")[0] == advisory.release
+    )
 
 
 def infer_ecosystem(version: str, *, hint: str | None = None) -> str:
@@ -162,7 +263,7 @@ def infer_ecosystem(version: str, *, hint: str | None = None) -> str:
             return "Ubuntu"
         if normalized == "RPM":
             lowered = version.lower()
-            if ".el" in lowered or ".rhel" in lowered:
+            if re.search(r"[._+]el\d", lowered) or ".rhel" in lowered:
                 return "Red Hat"
             if ".fc" in lowered:
                 return "Fedora"
@@ -177,7 +278,7 @@ def infer_ecosystem(version: str, *, hint: str | None = None) -> str:
     if _APK_REVISION.search(version):
         return "Alpine"
     if _RPM_DIST_HINT.search(version):
-        if ".el" in lowered or ".rhel" in lowered:
+        if re.search(r"[._+]el\d", lowered) or ".rhel" in lowered:
             return "Red Hat"
         if ".fc" in lowered:
             return "Fedora"
@@ -213,7 +314,9 @@ def parse_package_revision(raw: str, *, ecosystem_hint: str | None = None) -> Pa
     if len(parts) >= 2:
         name, version = parts[0], parts[1]
         ecosystem = infer_ecosystem(version, hint=ecosystem_hint)
-        return PackageInfo(ecosystem=ecosystem, name=name, version=version, raw=text)
+        vendor_match = re.search(r"\s\((?P<vendor>.*)\)$", text)
+        vendor = vendor_match.group("vendor") if vendor_match else None
+        return PackageInfo(ecosystem=ecosystem, name=name, version=version, raw=text, vendor=vendor)
     apk_inline = _APK_PKGVER_SPLIT.match(text)
     if apk_inline:
         return PackageInfo(
@@ -466,28 +569,230 @@ def load_distro_feed(path: Path) -> DistroFeed:
                 f"distro feed entry #{index} requires non-empty string fields "
                 "'ecosystem', 'package', and 'fixed_revision'"
             )
-        raw_cves = item.get("cves", [])
-        if not isinstance(raw_cves, list) or not all(isinstance(c, str) and c for c in raw_cves):
-            raise ValueError(f"distro feed entry #{index} 'cves' must be a list of CVE strings")
+        distro = parse_distro_release(ecosystem)
+        if distro is None:
+            raise ValueError(
+                f"distro feed entry #{index} 'ecosystem' {ecosystem!r} must name a supported "
+                f"distribution and its release (e.g. {DISTRO_RELEASE_EXAMPLES})"
+            )
+        if _upstream_version(fixed_revision) is None:
+            raise ValueError(
+                f"distro feed entry #{index} 'fixed_revision' {fixed_revision!r} is not a PHP "
+                "package revision"
+            )
+        raw_cves = item.get("cves")
+        if (
+            not isinstance(raw_cves, list)
+            or not raw_cves
+            or not all(isinstance(c, str) and _CVE_ID.fullmatch(c) for c in raw_cves)
+        ):
+            raise ValueError(
+                f"distro feed entry #{index} 'cves' must list the CVE IDs the revision fixes"
+            )
         advisory = item.get("advisory")
         url = item.get("url")
         entries.append(
             DistroBackportEntry(
-                ecosystem=normalize_ecosystem(ecosystem),
+                distro=distro,
                 package=package.strip(),
                 fixed_revision=fixed_revision.strip(),
                 cves=tuple(raw_cves),
-                advisory=str(advisory) if isinstance(advisory, str) and advisory else None,
-                url=str(url) if isinstance(url, str) and url else None,
+                advisory=advisory if isinstance(advisory, str) and advisory else None,
+                url=url if isinstance(url, str) and url else None,
             )
         )
     return DistroFeed(entries=tuple(entries), source=str(path))
 
 
-def _package_name_matches(feed_pkg: str, installed_pkg: str) -> bool:
-    if feed_pkg == installed_pkg:
-        return True
-    return installed_pkg.startswith(f"{feed_pkg}-")
+def _package_names(name: str) -> tuple[str, ...]:
+    """Return the binary package name and the source package it is built from."""
+    for suffix in ("-cli", "-fpm", "-cgi", "-common", "-apache2", "-embed"):
+        if name.endswith(suffix) and name != suffix:
+            return name, name[: -len(suffix)]
+    return (name,)
+
+
+def _upstream_version(version: str) -> str | None:
+    """Return the upstream part of a package version, without epoch and distro revision."""
+    rest = _split_epoch(version.strip())[1]
+    upstream = rest.rsplit("-", 1)[0] if "-" in rest else rest
+    return upstream if re.match(r"\d+\.\d+\.\d+", upstream) else None
+
+
+def upstream_release(version: str) -> tuple[int, int, int] | None:
+    """Return the numeric PHP release a package revision is based on."""
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", _upstream_version(version) or "")
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+
+
+def _rhel_minor(version: str) -> str | None:
+    match = _RHEL_RELEASE.fullmatch(version.rsplit("-", 1)[-1])
+    return (match["minor"] or match["mod_minor"]) if match else None
+
+
+def build_lineage(version: str, distro: DistroRelease) -> str | None:
+    """Identify the vendor build series of a revision, or None if it is not an official build.
+
+    Within one series a higher revision contains the changes of a lower one. Across series, such
+    as el9_4 and el9_2, or a Debian revision and a PPA rebuild of it, it says nothing.
+    """
+    revision = version.rsplit("-", 1)[-1] if "-" in version else ""
+    if distro.ecosystem == "Debian":
+        match = _DEBIAN_REVISION.fullmatch(revision)
+        if match is None or match["release"] not in (None, distro.release):
+            return None
+        return f"debian{match['tag'] or ''}"
+    if distro.ecosystem == "Ubuntu":
+        match = _UBUNTU_REVISION.fullmatch(revision)
+        if match is None:
+            return None
+        named = _UBUNTU_RELEASE.search(match["base"])
+        if named and named[1] != distro.release:
+            return None
+        prefix, _, digits = match["base"].partition("ubuntu")
+        series = digits.rsplit(".", 1)[0]
+        return f"{prefix}ubuntu{series}{'+esm' if match['esm'] else ''}"
+    if distro.ecosystem == "Alpine":
+        return "alpine" if _ALPINE_VERSION.fullmatch(version) else None
+    if distro.ecosystem in _RHEL_FAMILY:
+        match = _RHEL_RELEASE.fullmatch(revision)
+        if match is None or (match["major"] or match["mod_major"]) != distro.release.split(".")[0]:
+            return None
+        rebuilder = {"AlmaLinux": "alma", "Rocky Linux": "rocky"}.get(distro.ecosystem)
+        if match["rebuild"] not in (None, rebuilder):
+            return None
+        return f"{'module' if match['mod_major'] else 'base'}.{_rhel_minor(version) or ''}"
+    pattern = {"Fedora": _FEDORA_RELEASE, "Amazon Linux": _AMAZON_RELEASE}.get(distro.ecosystem)
+    match = pattern.fullmatch(revision) if pattern else None
+    return distro.release if match and match["release"] == distro.release else None
+
+
+def _refusal(package: PackageInfo, release: DistroRelease | None) -> str | None:
+    """Explain why vendor fix revisions say nothing about this package, if that is the case."""
+    if release is None:
+        return (
+            "The distribution release is unknown, so no vendor fix can be matched; "
+            f"state it with --distro-release (e.g. {DISTRO_RELEASE_EXAMPLES})."
+        )
+    label = f"{package.name} {package.version}"
+    lowered = package.version.lower()
+    if "sury" in lowered or "+0~" in lowered:
+        return f"{label} is a Sury build, not a {release} package; {release} fixes do not apply."
+    if "remi" in lowered or "remi" in (package.vendor or "").lower():
+        return f"{label} is a Remi build, not a {release} package; {release} fixes do not apply."
+    vendor = _RPM_VENDORS.get(release.ecosystem)
+    if vendor and package.vendor is not None and not package.vendor.lower().startswith(vendor):
+        return f"{label} was built by {package.vendor!r}, not by the vendor of {release}."
+    if build_lineage(package.version, release) is None:
+        return f"{label} is not recognised as an official {release} build."
+    return None
+
+
+def _entry_status(
+    package: PackageInfo, entry: DistroBackportEntry, release: DistroRelease
+) -> BackportStatus:
+    """Judge one vendor statement that already matches the package, release and a CVE."""
+    if entry.fixed_revision is None:
+        return BackportStatus.UNPATCHED
+    installed, fixed = upstream_release(package.version), upstream_release(entry.fixed_revision)
+    if installed is None or fixed is None or installed[:2] != fixed[:2]:
+        return BackportStatus.UNVERIFIED  # another PHP branch, e.g. a different module stream
+    lineage = build_lineage(package.version, release)
+    same_lineage = lineage == build_lineage(entry.fixed_revision, release)
+    if release.ecosystem in _RHEL_FAMILY and not same_lineage:
+        minors = _rhel_minor(package.version), _rhel_minor(entry.fixed_revision)
+        if None not in minors and minors[0] != minors[1]:
+            return BackportStatus.UNVERIFIED  # el9_4 and el9_2 are maintained separately
+    if compare_distro_revisions(release.ecosystem, package.version, entry.fixed_revision) < 0:
+        return BackportStatus.UNPATCHED
+    same_upstream = _upstream_version(package.version) == _upstream_version(entry.fixed_revision)
+    same_epoch = _split_epoch(package.version)[0] == _split_epoch(entry.fixed_revision)[0]
+    if lineage is not None and same_lineage and same_upstream and same_epoch:
+        return BackportStatus.PATCHED
+    return BackportStatus.UNVERIFIED
+
+
+def _highest_revision(ecosystem: str, entries: Iterable[DistroBackportEntry]) -> str | None:
+    highest: str | None = None
+    for entry in entries:
+        revision = entry.fixed_revision
+        if revision and (
+            highest is None or compare_distro_revisions(ecosystem, revision, highest) > 0
+        ):
+            highest = revision
+    return highest
+
+
+def evaluate_entries(
+    package: PackageInfo,
+    entries: Iterable[DistroBackportEntry],
+    *,
+    cves: tuple[str, ...],
+    release: DistroRelease | None,
+    source: str,
+    evidence_kind: str,
+) -> BackportVerification:
+    """Decide what vendor statements prove about an installed package."""
+    refusal = _refusal(package, release)
+    if refusal is not None or release is None:
+        return BackportVerification(
+            BackportStatus.UNVERIFIED, package, source, refusal or "", release=release
+        )
+    package = replace(package, ecosystem=release.ecosystem)
+    targets = set(cves)
+    names = _package_names(package.name)
+    judged = [
+        (entry, _entry_status(package, entry, release))
+        for entry in entries
+        if entry.package in names
+        and targets.intersection(entry.cves)
+        and release_applies(entry.distro, release)
+    ]
+    patched = [entry for entry, status in judged if status is BackportStatus.PATCHED]
+    unpatched = [entry for entry, status in judged if status is BackportStatus.UNPATCHED]
+    missing = sorted(targets - {cve for entry in patched for cve in entry.cves})
+
+    if unpatched:
+        status, decisive = BackportStatus.UNPATCHED, unpatched
+    elif targets and not missing:
+        status, decisive = BackportStatus.PATCHED, patched
+    else:
+        status, decisive = BackportStatus.UNVERIFIED, patched
+    fixed_revision = _highest_revision(release.ecosystem, decisive)
+    label = f"{release} package {package.name} {package.version}"
+    if status is BackportStatus.UNPATCHED:
+        detail = (
+            f"Installed {label} is older than the vendor fixed revision {fixed_revision}."
+            if fixed_revision
+            else f"The vendor lists {label} as affected and has published no fix."
+        )
+    elif status is BackportStatus.PATCHED:
+        detail = f"Installed {label} includes the vendor backport (fixed in {fixed_revision})."
+    else:
+        detail = (
+            f"{source} does not show that {label} contains the vendor fixes for "
+            f"{', '.join(missing)}."
+        )
+    symbol = "<" if status is BackportStatus.UNPATCHED else ">="
+    return BackportVerification(
+        status=status,
+        package=package,
+        source=source,
+        detail=detail,
+        fixed_revision=fixed_revision,
+        advisories=tuple(dict.fromkeys(entry.advisory for entry in decisive if entry.advisory)),
+        evidence=tuple(
+            Evidence(
+                evidence_kind,
+                f"{entry.distro}:{entry.package} {package.version} {symbol} "
+                f"{entry.fixed_revision or 'unfixed'}"
+                + (f" ({entry.advisory})" if entry.advisory else ""),
+                entry.url or source,
+            )
+            for entry in decisive
+        ),
+        release=release,
+    )
 
 
 def lookup_distro_feed(
@@ -495,119 +800,16 @@ def lookup_distro_feed(
     feed: DistroFeed,
     *,
     cves: tuple[str, ...],
-) -> BackportVerification | None:
-    """Match an installed package against an offline distro backport feed."""
-    exact_matches = [
-        entry
-        for entry in feed.entries
-        if ecosystems_match(entry.ecosystem, package.ecosystem) and entry.package == package.name
-    ]
-    matches = exact_matches or [
-        entry
-        for entry in feed.entries
-        if ecosystems_match(entry.ecosystem, package.ecosystem)
-        and _package_name_matches(entry.package, package.name)
-    ]
-    if not matches:
-        return None
-
-    target_cves = set(cves)
-    applicable = [
-        entry for entry in matches if not entry.cves or target_cves.intersection(entry.cves)
-    ]
-    if not applicable:
-        return None
-
-    unpatched_entries: list[DistroBackportEntry] = []
-    covered_cves: set[str] = set()
-    advisory_ids: list[str] = []
-    fixed_revs: list[str] = []
-
-    for entry in applicable:
-        cmp_result = compare_distro_revisions(
-            package.ecosystem, package.version, entry.fixed_revision
-        )
-        if entry.advisory:
-            advisory_ids.append(entry.advisory)
-        fixed_revs.append(entry.fixed_revision)
-        if cmp_result < 0:
-            unpatched_entries.append(entry)
-        else:
-            if entry.cves:
-                covered_cves.update(entry.cves)
-            else:
-                covered_cves.update(target_cves)
-
-    unique_advisories = tuple(dict.fromkeys(advisory_ids))
-    highest_fixed = fixed_revs[0]
-    for rev in fixed_revs[1:]:
-        if compare_distro_revisions(package.ecosystem, rev, highest_fixed) > 0:
-            highest_fixed = rev
-
-    if unpatched_entries:
-        evidence = tuple(
-            Evidence(
-                "distro_backport_feed",
-                f"{package.ecosystem}:{entry.package} fixed={entry.fixed_revision}"
-                + (f" ({entry.advisory})" if entry.advisory else ""),
-                feed.source,
-            )
-            for entry in unpatched_entries
-        )
-        return BackportVerification(
-            status=BackportStatus.UNPATCHED,
-            package=package,
-            source=feed.source,
-            detail=(
-                f"Installed {package.ecosystem} package {package.name} {package.version} is older "
-                f"than the vendor fixed revision {highest_fixed}."
-            ),
-            fixed_revision=highest_fixed,
-            advisories=unique_advisories,
-            evidence=evidence,
-        )
-
-    if target_cves and not target_cves.issubset(covered_cves):
-        missing = sorted(target_cves - covered_cves)
-        return BackportVerification(
-            status=BackportStatus.UNVERIFIED,
-            package=package,
-            source=feed.source,
-            detail=(
-                f"Distro feed did not cover all advisories for {package.name} "
-                f"(missing: {', '.join(missing)})."
-            ),
-            fixed_revision=highest_fixed,
-            advisories=unique_advisories,
-            evidence=(
-                Evidence(
-                    "distro_backport_feed",
-                    f"partial coverage for {package.ecosystem}:{package.name}",
-                    feed.source,
-                ),
-            ),
-        )
-
-    evidence = tuple(
-        Evidence(
-            "distro_backport_feed",
-            f"{package.ecosystem}:{entry.package} >= {entry.fixed_revision}"
-            + (f" ({entry.advisory})" if entry.advisory else ""),
-            feed.source,
-        )
-        for entry in applicable
-    )
-    return BackportVerification(
-        status=BackportStatus.PATCHED,
-        package=package,
+    release: DistroRelease | None,
+) -> BackportVerification:
+    """Judge an installed package against an offline distro backport feed."""
+    return evaluate_entries(
+        package,
+        feed.entries,
+        cves=cves,
+        release=release,
         source=feed.source,
-        detail=(
-            f"Installed {package.ecosystem} package {package.name} {package.version} includes the "
-            f"vendor backport (fixed in {highest_fixed})."
-        ),
-        fixed_revision=highest_fixed,
-        advisories=unique_advisories,
-        evidence=evidence,
+        evidence_kind="distro_backport_feed",
     )
 
 
@@ -627,260 +829,208 @@ def _osv_post(payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
         raw = response.read(MAX_OSV_RESPONSE_BYTES + 1)
         if len(raw) > MAX_OSV_RESPONSE_BYTES:
-            raise ValueError("OSV response exceeded 2 MiB limit")
+            raise ValueError(
+                f"OSV response exceeded {MAX_OSV_RESPONSE_BYTES // (1024 * 1024)} MiB limit"
+            )
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("OSV response was not a JSON object")
         return parsed
 
 
-def _osv_candidate_names(package: PackageInfo) -> tuple[str, ...]:
-    candidates = [package.name]
-    for suffix in ("-cli", "-fpm", "-cgi", "-common", "-apache2", "-embed"):
-        if package.name.endswith(suffix):
-            base = package.name[: -len(suffix)]
-            if base:
-                candidates.append(base)
-    return tuple(dict.fromkeys(candidates))
+def osv_ecosystems(release: DistroRelease) -> tuple[str, ...]:
+    """Return the release-qualified OSV ecosystems that describe a host release."""
+    major, _, minor = release.release.partition(".")
+    if release.ecosystem == "Debian":
+        return (f"Debian:{release.release}",)
+    if release.ecosystem == "Ubuntu":
+        lts = ":LTS" if int(major) % 2 == 0 and minor == "04" else ""
+        return tuple(f"{base}:{release.release}{lts}" for base in ("Ubuntu", "Ubuntu:Pro"))
+    if release.ecosystem == "Alpine":
+        return (f"Alpine:v{release.release}",)
+    if release.ecosystem in {"AlmaLinux", "Rocky Linux"}:
+        return (f"{release.ecosystem}:{major}",)
+    if release.ecosystem == "Red Hat":
+        if int(major) >= 10:
+            return (
+                f"Red Hat:enterprise_linux:{release.release}",
+                f"Red Hat:enterprise_linux_eus:{release.release}",
+            )
+        products = ("rhel_eus", "rhel_eus_long_life", "rhel_e4s", "rhel_aus", "rhel_tus")
+        extended = tuple(f"Red Hat:{p}:{release.release}::appstream" for p in products)
+        return (f"Red Hat:enterprise_linux:{major}::appstream", *(extended if minor else ()))
+    return ()
 
 
-def _osv_ecosystem_name(ecosystem: str) -> str:
-    norm = normalize_ecosystem(ecosystem)
-    if norm == "RPM":
-        return "Red Hat"
-    return norm
+def _query_osv(ecosystem: str, name: str, *, timeout: float) -> list[Any]:
+    """Return every record OSV lists for a package, or raise if the listing is incomplete."""
+    payload: dict[str, Any] = {"package": {"name": name, "ecosystem": ecosystem}}
+    records: list[Any] = []
+    for _ in range(MAX_OSV_PAGES):
+        reply = _osv_post(payload, timeout=timeout)
+        vulns = reply.get("vulns", [])
+        if not isinstance(vulns, list):
+            raise ValueError("OSV response 'vulns' was not a list")
+        records.extend(vulns)
+        token = reply.get("next_page_token")
+        if not token:
+            return records
+        payload = {**payload, "page_token": token}
+    raise ValueError(f"OSV listing for {ecosystem} {name} exceeded {MAX_OSV_PAGES} pages")
 
 
-def _vuln_matching_cves(vuln: dict[str, Any], target_cves: set[str]) -> set[str]:
-    matched: set[str] = set()
-    vuln_id = vuln.get("id")
-    if isinstance(vuln_id, str) and vuln_id in target_cves:
-        matched.add(vuln_id)
-    aliases = vuln.get("aliases")
-    if isinstance(aliases, list):
-        for alias in aliases:
-            if isinstance(alias, str) and alias in target_cves:
-                matched.add(alias)
-    return matched
+def _vuln_cves(vuln: dict[str, Any]) -> set[str]:
+    """Return the CVEs a record is about. Distribution records name them in ``upstream``."""
+    found = {vuln.get("id")}
+    for key in ("aliases", "upstream"):
+        values = vuln.get(key)
+        if isinstance(values, list):
+            found.update(value for value in values if isinstance(value, str))
+    return {value for value in found if isinstance(value, str)}
 
 
-def _extract_osv_fixed_revisions(
-    vuln: dict[str, Any],
-    *,
-    ecosystem: str,
-    candidate_names: tuple[str, ...],
-) -> list[str]:
-    fixed_revs: list[str] = []
-    affected = vuln.get("affected")
-    if not isinstance(affected, list):
-        return fixed_revs
-    for item in affected:
-        if not isinstance(item, dict):
+def _osv_fixes(item: dict[str, Any], ecosystem: str, version: str) -> list[str | None]:
+    """Return the revisions that fix one affected package; None says it is affected as installed."""
+    ranges, versions = item.get("ranges"), item.get("versions")
+    fixes: list[str | None] = []
+    if isinstance(versions, list) and version in versions and not ranges:
+        fixes.append(None)
+    for item_range in ranges if isinstance(ranges, list) else ():
+        # GIT ranges hold upstream commits, which say nothing about a package.
+        if not isinstance(item_range, dict) or item_range.get("type") != "ECOSYSTEM":
             continue
-        pkg = item.get("package")
-        if isinstance(pkg, dict):
-            pkg_eco = str(pkg.get("ecosystem", ""))
-            pkg_name = str(pkg.get("name", ""))
-            if pkg_eco and not ecosystems_match(pkg_eco, ecosystem):
-                continue
-            if pkg_name and pkg_name not in candidate_names:
-                continue
-        ranges = item.get("ranges")
-        if not isinstance(ranges, list):
+        events: dict[str, list[str]] = {}
+        for event in item_range.get("events") or ():
+            for kind, value in event.items() if isinstance(event, dict) else ():
+                events.setdefault(kind, []).append(str(value))
+        if any(
+            start != "0" and compare_distro_revisions(ecosystem, version, start) < 0
+            for start in events.get("introduced", ())
+        ):
             continue
-        for rng in ranges:
-            if not isinstance(rng, dict):
+        last = events.get("last_affected", [])
+        if any(compare_distro_revisions(ecosystem, version, value) <= 0 for value in last):
+            fixes.append(None)
+        if not last:
+            fixes.extend(events.get("fixed") or [None])
+    return fixes
+
+
+def _osv_entries(
+    records: Iterable[Any], package: PackageInfo, *, cves: tuple[str, ...]
+) -> list[DistroBackportEntry]:
+    """Convert OSV records to vendor statements, dropping whatever cannot be one."""
+    entries: list[DistroBackportEntry] = []
+    for vuln in records:
+        if not isinstance(vuln, dict) or vuln.get("withdrawn"):
+            continue
+        hits = tuple(sorted(_vuln_cves(vuln).intersection(cves)))
+        affected = vuln.get("affected")
+        if not hits or not isinstance(affected, list):
+            continue
+        for item in affected:
+            target = item.get("package") if isinstance(item, dict) else None
+            if not isinstance(target, dict):
                 continue
-            events = rng.get("events")
-            if not isinstance(events, list):
+            distro = parse_distro_release(str(target.get("ecosystem", "")))
+            if distro is None:
                 continue
-            for event in events:
-                if isinstance(event, dict) and isinstance(event.get("fixed"), str):
-                    fixed_revs.append(event["fixed"])
-    return fixed_revs
+            entries.extend(
+                DistroBackportEntry(
+                    distro=distro,
+                    package=str(target.get("name", "")),
+                    fixed_revision=fixed,
+                    cves=hits,
+                    advisory=str(vuln.get("id") or "OSV record"),
+                )
+                for fixed in _osv_fixes(item, distro.ecosystem, package.version)
+            )
+    return entries
 
 
 def query_osv_backport(
     package: PackageInfo,
     *,
     cves: tuple[str, ...],
+    release: DistroRelease | None,
     timeout: float = 5.0,
 ) -> BackportVerification:
-    """Opt-in OSV.dev query distinguishing patched vs unpatched vendor packages."""
-    target_cves = set(cves)
-    osv_eco = _osv_ecosystem_name(package.ecosystem)
-    candidate_names = _osv_candidate_names(package)
-
-    matched_vuln_ids: list[str] = []
-    vuln_fixed_revs: list[str] = []
-
-    try:
-        # 1. Exact version query: if OSV reports any target CVE for this package+version,
-        #    the vendor package is confirmed UNPATCHED.
-        for pkg_name in candidate_names:
-            resp = _osv_post(
-                {
-                    "version": package.version,
-                    "package": {"name": pkg_name, "ecosystem": osv_eco},
-                },
-                timeout=timeout,
-            )
-            vulns = resp.get("vulns")
-            if not isinstance(vulns, list):
-                continue
-            for vuln in vulns:
-                if not isinstance(vuln, dict):
-                    continue
-                if _vuln_matching_cves(vuln, target_cves):
-                    vuln_id = str(vuln.get("id") or "OSV-UNKNOWN")
-                    matched_vuln_ids.append(vuln_id)
-                    vuln_fixed_revs.extend(
-                        _extract_osv_fixed_revisions(
-                            vuln, ecosystem=osv_eco, candidate_names=candidate_names
-                        )
-                    )
-            if matched_vuln_ids:
-                break
-
-        if matched_vuln_ids:
-            unique_ids = tuple(dict.fromkeys(matched_vuln_ids))
-            fixed_rev = vuln_fixed_revs[0] if vuln_fixed_revs else None
-            for rev in vuln_fixed_revs[1:]:
-                if fixed_rev and compare_distro_revisions(package.ecosystem, rev, fixed_rev) > 0:
-                    fixed_rev = rev
-            evidence = tuple(
-                Evidence(
-                    "osv_advisory", f"{vid} affects {package.name} {package.version}", OSV_QUERY_URL
-                )
-                for vid in unique_ids
-            )
-            detail = (
-                f"OSV.dev confirms {osv_eco} package {package.name} {package.version} is "
-                f"affected ({', '.join(unique_ids)})."
-            )
-            if fixed_rev:
-                detail += f" Fixed revision: {fixed_rev}."
-            return BackportVerification(
-                status=BackportStatus.UNPATCHED,
-                package=package,
-                source=OSV_QUERY_URL,
-                detail=detail,
-                fixed_revision=fixed_rev,
-                advisories=unique_ids,
-                evidence=evidence,
-            )
-
-        # 2. Package-level query (without version) to verify OSV actually tracks the target CVEs
-        #    for this package/ecosystem with a fixed revision <= installed version.
-        covered_cves: set[str] = set()
-        patched_advisories: list[str] = []
-        patched_fixed_revs: list[str] = []
-        for pkg_name in candidate_names:
-            pkg_resp = _osv_post(
-                {"package": {"name": pkg_name, "ecosystem": osv_eco}},
-                timeout=timeout,
-            )
-            vulns = pkg_resp.get("vulns")
-            if not isinstance(vulns, list):
-                continue
-            for vuln in vulns:
-                if not isinstance(vuln, dict):
-                    continue
-                hits = _vuln_matching_cves(vuln, target_cves)
-                if not hits:
-                    continue
-                fixed_candidates = _extract_osv_fixed_revisions(
-                    vuln, ecosystem=osv_eco, candidate_names=candidate_names
-                )
-                if any(
-                    compare_distro_revisions(package.ecosystem, package.version, rev) >= 0
-                    for rev in fixed_candidates
-                ):
-                    covered_cves.update(hits)
-                    vuln_id = str(vuln.get("id") or "OSV-ADVISORY")
-                    patched_advisories.append(vuln_id)
-                    patched_fixed_revs.extend(fixed_candidates)
-            if target_cves and target_cves.issubset(covered_cves):
-                break
-
-        if target_cves and target_cves.issubset(covered_cves):
-            unique_ids = tuple(dict.fromkeys(patched_advisories))
-            highest_fixed = patched_fixed_revs[0] if patched_fixed_revs else None
-            for rev in patched_fixed_revs[1:]:
-                if (
-                    highest_fixed
-                    and compare_distro_revisions(package.ecosystem, rev, highest_fixed) > 0
-                ):
-                    highest_fixed = rev
-            evidence = tuple(
-                Evidence(
-                    "osv_advisory",
-                    f"{vid} patched in {package.name} {package.version}"
-                    + (f" (fixed {highest_fixed})" if highest_fixed else ""),
-                    OSV_QUERY_URL,
-                )
-                for vid in unique_ids
-            )
-            return BackportVerification(
-                status=BackportStatus.PATCHED,
-                package=package,
-                source=OSV_QUERY_URL,
-                detail=(
-                    f"OSV.dev confirms {osv_eco} package {package.name} {package.version} "
-                    f"includes vendor backports ({', '.join(unique_ids)})."
-                ),
-                fixed_revision=highest_fixed,
-                advisories=unique_ids,
-                evidence=evidence,
-            )
-
+    """Opt-in OSV.dev lookup for the host's release. Sends nothing if it could prove nothing."""
+    refusal = _refusal(package, release)
+    ecosystems = osv_ecosystems(release) if release else ()
+    if refusal is None and not ecosystems:
+        refusal = f"OSV.dev publishes no advisories for {release}."
+    if refusal is not None or release is None:
         return BackportVerification(
-            status=BackportStatus.UNVERIFIED,
-            package=package,
-            source=OSV_QUERY_URL,
-            detail=(
-                f"OSV.dev has no confirming vendor advisory for {osv_eco} package "
-                f"{package.name} {package.version}."
-            ),
-            evidence=(
-                Evidence(
-                    "osv_advisory",
-                    f"no matching vendor advisory for {osv_eco}:{package.name}",
-                    OSV_QUERY_URL,
-                ),
-            ),
+            BackportStatus.UNVERIFIED, package, OSV_QUERY_URL, refusal or "", release=release
         )
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+    names = _package_names(package.name)
+    # RPM advisories list binary packages; the others list source packages.
+    name = names[0] if release.ecosystem in _RPM_VENDORS else names[-1]
+    try:
+        records = [
+            record
+            for ecosystem in ecosystems
+            for record in _query_osv(ecosystem, name, timeout=timeout)
+        ]
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         return BackportVerification(
             status=BackportStatus.UNVERIFIED,
             package=package,
             source=OSV_QUERY_URL,
             detail=f"OSV.dev lookup failed: {exc}",
-            error=str(exc),
+            error=str(exc) or type(exc).__name__,
+            release=release,
         )
+    return evaluate_entries(
+        package,
+        _osv_entries(records, package, cves=cves),
+        cves=cves,
+        release=release,
+        source=OSV_QUERY_URL,
+        evidence_kind="osv_advisory",
+    )
 
 
 def verify_backport(
     package_revision: str | None,
     *,
     cves: tuple[str, ...],
+    release: DistroRelease | None = None,
     distro_feed: DistroFeed | None = None,
     check_osv: bool = False,
     osv_timeout: float = 5.0,
     ecosystem_hint: str | None = None,
+    php_release: tuple[int, int, int] | None = None,
 ) -> BackportVerification | None:
-    """Verify whether a distro package revision is backport-patched."""
-    if not package_revision:
+    """Verify whether a distro package revision is backport-patched.
+
+    Every requested source is consulted, and one that shows the package unpatched wins.
+    """
+    if not package_revision or (distro_feed is None and not check_osv):
         return None
     package = parse_package_revision(package_revision, ecosystem_hint=ecosystem_hint)
+    source = distro_feed.source if distro_feed is not None else OSV_QUERY_URL
+    problem = None
     if package is None:
-        return None
+        problem = f"The package revision {package_revision!r} was not recognised."
+    elif php_release is not None and upstream_release(package.version) != php_release:
+        problem = (
+            f"The owning package {package.name} {package.version} is not the PHP "
+            f"{'.'.join(map(str, php_release))} that the binary reports."
+        )
+    if package is None or problem is not None:
+        return BackportVerification(
+            BackportStatus.UNVERIFIED, package, source, problem or "", release=release
+        )
+    results: list[BackportVerification] = []
     if distro_feed is not None:
-        feed_result = lookup_distro_feed(package, distro_feed, cves=cves)
-        if feed_result is not None and feed_result.status is not BackportStatus.UNVERIFIED:
-            return feed_result
-        if not check_osv:
-            return feed_result
+        results.append(lookup_distro_feed(package, distro_feed, cves=cves, release=release))
     if check_osv:
-        return query_osv_backport(package, cves=cves, timeout=osv_timeout)
-    return None
+        results.append(query_osv_backport(package, cves=cves, release=release, timeout=osv_timeout))
+    for status in (BackportStatus.UNPATCHED, BackportStatus.PATCHED):
+        for result in results:
+            if result.status is status:
+                return result
+    details = " ".join(dict.fromkeys(result.detail for result in results))
+    return replace(results[-1], detail=details)

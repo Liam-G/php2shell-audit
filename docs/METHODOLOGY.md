@@ -16,15 +16,43 @@ framework, cookie, file extension, or error-page appearance.
 
 ## Classification
 
-- `affected`: the observed version is in the published affected range;
+- `affected`: the observed version is below the upstream fixed release of its
+  branch, or its branch is older than PHP 8.2. The PHP advisories state no lower
+  bound, so old versions such as 5.3 are affected, not unknown;
 - `patched`: the version is at or above the upstream fixed release in PHP
-  8.2, 8.3, 8.4, or 8.5;
+  8.2, 8.3, 8.4, or 8.5, or the package is a confirmed vendor backport;
 - `unknown`: evidence is absent or outside the published stable-release table;
 - `error`: input or an operational failure prevented assessment.
 
 Confidence describes the evidence, not severity. Local upstream builds receive
 high confidence. OS packages receive medium confidence when the upstream number
 appears affected because a backport may exist. HTTP evidence is always low confidence.
+
+## Vendor backports
+
+A vendor fix revision is evidence only for the packages it was published for.
+`patched` therefore needs all of the following, for every CVE in the catalog:
+
+1. the installed package is an official build of the distribution. This is judged
+   from the format of its revision and, for RPM, from the vendor tag. Debian and
+   Alpine packages carry no vendor tag, so a private rebuild that imitates the
+   official revision format cannot be told apart;
+2. the advisory is for the release the host runs, from `os-release` or
+   `--distro-release`;
+3. the advisory names the installed package or its source package;
+4. both revisions belong to the same series (for example `el9_4`, a module build,
+   `~deb12uN`, or the same Ubuntu base revision) and carry the same upstream PHP
+   version. A higher number in another series does not show that a patch is in it;
+5. the installed revision is at or above the fixed one.
+
+`unpatched` needs the same release and package, and a revision below the vendor's
+fix. It wins over `patched` when sources disagree. Everything else is
+`unverified`: the finding stays `affected` with medium confidence, and its detail
+says which evidence is missing.
+
+OSV.dev is queried by package and release, not by version, and the revisions are
+compared locally. Withdrawn records, upstream commit ranges and records for other
+releases are ignored. A failed or incomplete listing is never evidence.
 
 ## Deliberate exclusions
 

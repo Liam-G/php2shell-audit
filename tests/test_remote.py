@@ -1,3 +1,4 @@
+import http.client
 import json
 import ssl
 import urllib.error
@@ -159,6 +160,8 @@ def test_unrecognized_version_after_header_match(build_opener, _parse) -> None:
         urllib.error.URLError("offline"),
         TimeoutError("timed out"),
         OSError("connection reset"),
+        http.client.BadStatusLine("garbage"),
+        http.client.IncompleteRead(b""),
     ],
 )
 @patch("php2shell_audit.remote.urllib.request.build_opener")

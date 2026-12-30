@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import re
 import ssl
 import urllib.error
@@ -93,13 +94,13 @@ def inspect_target(
         headers = exc.headers
         final_url = exc.geturl()
         status_code = exc.code
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, OSError, ValueError) as exc:
         return Finding(
             normalized,
             Status.ERROR,
             Confidence.LOW,
             "HTTP inspection failed",
-            str(exc),
+            str(exc) or type(exc).__name__,
             cves=active_catalog.cves,
         )
     values = [value for name in ("X-Powered-By", "Server") for value in headers.get_all(name, [])]

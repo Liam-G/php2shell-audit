@@ -13,9 +13,18 @@ from .advisory import (
     needs_backport_check,
     parse_version,
 )
-from .backports import DistroFeed, load_distro_feed, verify_backport
+from .backports import (
+    DISTRO_RELEASE_EXAMPLES,
+    DistroFeed,
+    DistroRelease,
+    load_distro_feed,
+    parse_distro_release,
+    parse_package_revision,
+    upstream_release,
+    verify_backport,
+)
 from .hunt import hunt
-from .local import scan_local
+from .local import host_release, scan_local
 from .models import ScanReport, Status
 from .remote import scan_remote
 from .reporting import render, render_advisories
@@ -40,7 +49,12 @@ def _advisory_option(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _backport_options(parser: argparse.ArgumentParser) -> None:
+def _backport_options(parser: argparse.ArgumentParser, release_help: str) -> None:
+    parser.add_argument(
+        "--distro-release",
+        metavar="DISTRO:RELEASE",
+        help=f"{release_help} (e.g. {DISTRO_RELEASE_EXAMPLES})",
+    )
     parser.add_argument(
         "--distro-feed",
         type=Path,
@@ -71,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--php-bin", action="append", default=[], help="Explicit PHP binary; repeatable"
     )
     _advisory_option(local)
-    _backport_options(local)
+    _backport_options(local, "Distribution release of this host, if os-release does not say")
     _report_options(local)
 
     remote = commands.add_parser("remote", help="Passively inspect authorized HTTP targets")
@@ -97,10 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
     version.add_argument("php_version")
     version.add_argument(
         "--package-revision",
-        help="Optional OS package provenance string (e.g. 'php8.2-cli 8.2.26-1~deb12u2')",
+        help=(
+            "Optional OS package of that PHP version (e.g. 'php8.3-cli 8.3.6-0ubuntu0.24.04.13')"
+        ),
     )
     _advisory_option(version)
-    _backport_options(version)
+    _backport_options(
+        version, "Distribution release the package comes from; without it no fix can match"
+    )
     _report_options(version)
 
     advisories = commands.add_parser(
@@ -156,6 +174,18 @@ def _load_feed_arg(path: Path | None) -> DistroFeed | None:
         raise ConfigurationError(str(exc)) from exc
 
 
+def _parse_release_arg(value: str | None) -> DistroRelease | None:
+    if value is None:
+        return None
+    release = parse_distro_release(value)
+    if release is None:
+        raise ConfigurationError(
+            f"--distro-release {value!r} is not a supported DISTRO:RELEASE "
+            f"(e.g. {DISTRO_RELEASE_EXAMPLES})"
+        )
+    return release
+
+
 def _validate_osv_timeout(timeout: float) -> float:
     if not 0 < timeout <= 60:
         raise ConfigurationError("--osv-timeout must be greater than 0 and at most 60")
@@ -174,20 +204,33 @@ def _execute(args: argparse.Namespace) -> ScanReport:
         catalog = _load_catalog_arg(args.advisory_file)
         feed = _load_feed_arg(args.distro_feed)
         osv_timeout = _validate_osv_timeout(args.osv_timeout)
+        try:
+            release = host_release(_parse_release_arg(args.distro_release))
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
         return scan_local(
             args.php_bin or None,
             catalog=catalog,
             distro_feed=feed,
             check_osv=args.check_osv,
             osv_timeout=osv_timeout,
+            distro_release=release,
         )
     if args.command == "version":
         catalog = _load_catalog_arg(args.advisory_file)
         feed = _load_feed_arg(args.distro_feed)
         osv_timeout = _validate_osv_timeout(args.osv_timeout)
+        release = _parse_release_arg(args.distro_release)
         version = parse_version(args.php_version)
         if not version:
             raise ConfigurationError(f"invalid PHP version: {args.php_version!r}")
+        package = parse_package_revision(args.package_revision or "")
+        packaged = upstream_release(package.version) if package else None
+        if package and packaged not in (None, (version.major, version.minor, version.patch)):
+            raise ConfigurationError(
+                f"--package-revision {package.name} {package.version} is not a package of "
+                f"PHP {version}"
+            )
         backport = None
         if (
             args.package_revision
@@ -197,6 +240,7 @@ def _execute(args: argparse.Namespace) -> ScanReport:
             backport = verify_backport(
                 args.package_revision,
                 cves=catalog.cves,
+                release=release,
                 distro_feed=feed,
                 check_osv=args.check_osv,
                 osv_timeout=osv_timeout,

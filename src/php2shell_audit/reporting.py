@@ -44,6 +44,13 @@ def render_text(report: ScanReport) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _affected_range(catalog: AdvisoryCatalog) -> str:
+    fixed = ", ".join(f"< {version}" for _, version in sorted(catalog.fixed_releases.items()))
+    if catalog.min_affected_version is None:
+        return f"{fixed} (the advisories state no lower bound)"
+    return f"{fixed}, from {catalog.min_affected_version}"
+
+
 def render_advisories(catalog: AdvisoryCatalog, output_format: str) -> str:
     if output_format == "json":
         return json.dumps(catalog.as_dict(), indent=2) + "\n"
@@ -52,7 +59,8 @@ def render_advisories(catalog: AdvisoryCatalog, output_format: str) -> str:
         f"source: {catalog.source}",
         f"schema_version: {catalog.schema_version}",
         f"updated: {catalog.updated}",
-        f"affected_range: >= {catalog.min_affected_version} (EOL < {catalog.min_supported_branch})",
+        f"affected_range: {_affected_range(catalog)}",
+        f"end_of_life: < {catalog.min_supported_branch} (no fixed upstream release)",
         "",
         "advisories:",
     ]

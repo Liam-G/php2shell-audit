@@ -45,6 +45,7 @@ def test_render_advisories_text_and_json() -> None:
     assert "CVE-2026-109618" in text
     assert "GHSA-w8hw-w9fx-j79w" in text
     assert "PHP 8.2: 8.2.35" in text
+    assert "affected_range: < 8.2.35, < 8.3.36, < 8.4.27, < 8.5.12 (the advisories" in text
 
     data = json.loads(render_advisories(catalog, "json"))
     assert data["source"] == "bundled"
